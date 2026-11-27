@@ -1,0 +1,690 @@
+ Get-Content src\providers\image\openai.ts, src\providers\video\fal.ts, src\providers\factory.ts
+import OpenAI from "openai";
+import type { ImageProvider } from "../../schema/providers.js";
+
+export class OpenAIImage implements ImageProvider {
+  private client: OpenAI;
+  private model: string;
+
+  constructor(model: string = "gpt-image-1.5", apiKey?: string) {
+    const key = apiKey ?? process.env["OPENAI_API_KEY"];
+    if (!key) throw new Error("OPENAI_API_KEY environment variable is required");
+    this.client = new OpenAI({ apiKey: key });
+    this.model = model;
+  }
+
+  async generate(prompt: string, style?: string): Promise<Buffer> {
+    const fullPrompt = style
+      ? `${prompt}. Style: ${style}. Vertical portrait orientation, 2:3 aspect ratio. No text, no watermarks.`
+      : `${prompt}. Vertical portrait orientation, 2:3 aspect ratio. No text, no watermarks.`;
+
+    const response = await this.client.images.generate({
+      model: this.model,
+      prompt: fullPrompt,
+      n: 1,
+      size: "1024x1536",
+      quality: "high",
+      output_format: "png",
+    });
+
+    const b64 = response.data?.[0]?.b64_json;
+    if (!b64) {
+      throw new Error("OpenAI returned no image data");
+    }
+
+    return Buffer.from(b64, "base64");
+  }
+}
+import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createFalClient, type FalClient } from "@fal-ai/client";
+import type { VideoProvider, VideoResult } from "../../schema/providers.js";
+
+const DEFAULT_MODEL = "fal-ai/kling-video/v2.6/pro/image-to-video";
+
+export class FalVideo implements VideoProvider {
+  private client: FalClient;
+  private modelId: string;
+
+  readonly supportedDurations = [5, 10];
+
+  constructor(modelId: string = DEFAULT_MODEL, apiKey?: string) {
+    const key = apiKey ?? process.env["FAL_API_KEY"];
+    if (!key) throw new Error("FAL_API_KEY environment variable is required for video generation");
+    this.client = createFalClient({ credentials: key });
+    this.modelId = modelId;
+  }
+
+  async generate(opts: {
+    sourceImage: Buffer;
+    prompt: string;
+    durationSeconds?: number;
+    aspectRatio?: string;
+    negativePrompt?: string;
+  }): Promise<VideoResult> {
+    const durationSeconds = opts.durationSeconds ?? 5;
+    const aspectRatio = opts.aspectRatio ?? "9:16";
+
+    // Upload source image to fal storage
+    const imageBlob = new Blob([new Uint8Array(opts.sourceImage)], { type: "image/png" });
+    const imageUrl = await this.client.storage.upload(imageBlob);
+
+    // Subscribe handles the queue + polling cycle in one await
+    const result = await this.client.subscribe(this.modelId, {
+      input: {
+        prompt: opts.prompt,
+        image_url: imageUrl,
+        duration: durationSeconds,
+        aspect_ratio: aspectRatio,
+        cfg_scale: 0.5,
+        ...(opts.negativePrompt ? { negative_prompt: opts.negativePrompt } : {}),
+      },
+      pollInterval: 5_000,
+    });
+
+    // Extract the video URL from the result
+    const data = result.data as Record<string, unknown>;
+    const video = data?.video as Record<string, string> | undefined;
+    const videoUrl = video?.url;
+    if (!videoUrl) {
+      throw new Error("fal.ai returned no video URL in response");
+    }
+
+    // Download the video to a temp file
+    const tmpPath = path.join(os.tmpdir(), `openreels-fal-${Date.now()}.mp4`);
+    const response = await fetch(videoUrl);
+    if (!response.ok) {
+      throw new Error(`Failed to download fal.ai video: ${response.status}`);
+    }
+    const buffer = Buffer.from(await response.arrayBuffer());
+    await fsp.writeFile(tmpPath, buffer);
+
+    if (fs.statSync(tmpPath).size === 0) {
+      throw new Error("fal.ai video download produced empty file");
+    }
+
+    return { filePath: tmpPath, durationSeconds };
+  }
+}
+import { createAnthropic } from "@ai-sdk/anthropic";
+import { createGoogleGenerativeAI } from "@ai-sdk/google";
+import { createOpenAI } from "@ai-sdk/openai";
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import type { LanguageModel } from "ai";
+import type {
+  ImageProvider,
+  ImageProviderKey,
+  LLMProvider,
+  LLMProviderKey,
+  MusicProvider,
+  MusicProviderKey,
+  SearchProviderKey,
+  StockProvider,
+  StockProviderKey,
+  TTSProvider,
+  TTSProviderKey,
+  VideoProvider,
+  VideoProviderKey,
+} from "../schema/providers.js";
+import { GeminiImage } from "./image/gemini.js";
+import { OpenAIImage } from "./image/openai.js";
+import { AnthropicLLM } from "./llm/anthropic.js";
+import { GeminiLLM } from "./llm/gemini.js";
+import { OpenAILLM } from "./llm/openai.js";
+import { OpenAICompatibleLLM } from "./llm/openai-compatible.js";
+import { OpenRouterLLM } from "./llm/openrouter.js";
+import { BundledMusic } from "./music/bundled-adapter.js";
+import { LyriaMusic } from "./music/lyria.js";
+import { createTavilySearchTools } from "./search/tavily.js";
+import { PexelsStock } from "./stock/pexels.js";
+import { PixabayStock } from "./stock/pixabay.js";
+import { AlignedTTSProvider } from "./tts/aligned-tts-provider.js";
+import { ElevenLabsTTS } from "./tts/elevenlabs.js";
+import { GeminiTTS } from "./tts/gemini.js";
+import { InworldTTS } from "./tts/inworld.js";
+import { KokoroTTS } from "./tts/kokoro.js";
+import { OpenAITTS } from "./tts/openai.js";
+import { WhisperAligner } from "./tts/whisper-aligner.js";
+import { FalVideo } from "./video/fal.js";
+import { GeminiVideo } from "./video/gemini.js";
+
+export interface ProviderConfig {
+  llm: LLMProviderKey;
+  tts: TTSProviderKey;
+  image: ImageProviderKey;
+  stock?: StockProviderKey;
+  video?: VideoProviderKey;
+  music?: MusicProviderKey;
+  videoModel?: string;
+  kokoroVoice?: string;
+  keys?: Record<string, string>;
+  llmModel?: string;
+  llmBaseUrl?: string;
+  searchProvider?: SearchProviderKey;
+}
+
+export interface Providers {
+  llm: LLMProvider;
+  tts: TTSProvider;
+  imageGen: ImageProvider;
+  stock: StockProvider[];
+  videoProviders: VideoProvider[];
+  music: MusicProvider;
+}
+
+/** Providers that have native web search tools built in. */
+const NATIVE_SEARCH_PROVIDERS = new Set<LLMProviderKey>(["anthropic", "openai", "gemini"]);
+
+/**
+ * Resolve which search tools to inject based on provider type and config.
+ * Returns undefined when native tools should be used (no injection needed).
+ */
+function resolveSearchTools(
+  llmProvider: LLMProviderKey,
+  searchProvider: SearchProviderKey | undefined,
+  keys: Record<string, string>,
+): Record<string, unknown> | undefined {
+  // Explicit search provider override
+  if (searchProvider === "tavily") {
+    return createTavilySearchTools(keys["TAVILY_API_KEY"]);
+  }
+  if (searchProvider === "none") {
+    return {};
+  }
+  if (searchProvider === "native") {
+    if (!NATIVE_SEARCH_PROVIDERS.has(llmProvider)) {
+      throw new Error(
+        `Provider "${llmProvider}" does not support native search. Use --search-provider tavily or --search-provider none.`,
+      );
+    }
+    return undefined; // Let the subclass use its native tools
+  }
+
+  // Auto-detect: native providers use their own tools, others try Tavily
+  if (NATIVE_SEARCH_PROVIDERS.has(llmProvider)) {
+    return undefined;
+  }
+  const tavilyKey = keys["TAVILY_API_KEY"] ?? process.env["TAVILY_API_KEY"];
+  if (tavilyKey) {
+    return createTavilySearchTools(tavilyKey);
+  }
+  console.warn(
+    "\nWarning: No search provider configured. TAVILY_API_KEY not set.\n" +
+      "Research agent will use parametric knowledge only (no web search).\n" +
+      "Get a key: https://tavily.com/ or use --search-provider none to suppress this warning.\n",
+  );
+  return {};
+}
+
+export function createProviders(config: ProviderConfig): Providers {
+  const k = config.keys ?? {};
+  const searchTools = resolveSearchTools(config.llm, config.searchProvider, k);
+
+  let llm: LLMProvider;
+  switch (config.llm) {
+    case "openai":
+      llm = new OpenAILLM(config.llmModel, k["OPENAI_API_KEY"], searchTools);
+      break;
+    case "gemini":
+      llm = new GeminiLLM(config.llmModel, k["GOOGLE_API_KEY"], searchTools);
+      break;
+    case "openrouter":
+      llm = new OpenRouterLLM(config.llmModel, k["OPENROUTER_API_KEY"], searchTools);
+      break;
+    case "openai-compatible": {
+      const baseUrl = config.llmBaseUrl ?? process.env["OPENREELS_LLM_BASE_URL"];
+      const model = config.llmModel ?? process.env["OPENREELS_LLM_MODEL"];
+      if (!baseUrl) throw new Error("llmBaseUrl is required for openai-compatible provider");
+      if (!model) throw new Error("llmModel is required for openai-compatible provider");
+      const apiKey = k["OPENREELS_LLM_API_KEY"] ?? process.env["OPENREELS_LLM_API_KEY"];
+      llm = new OpenAICompatibleLLM(baseUrl, model, apiKey, searchTools);
+      break;
+    }
+    default:
+      llm = new AnthropicLLM(config.llmModel, k["ANTHROPIC_API_KEY"], searchTools);
+      break;
+  }
+
+  // Providers that lack native timestamps get wrapped with the alignment decorator.
+  // The aligner is shared (lazy singleton) so the Whisper model loads only once.
+  const aligner = new WhisperAligner();
+
+  let tts: TTSProvider;
+  switch (config.tts) {
+    case "kokoro":
+      tts = new AlignedTTSProvider(new KokoroTTS(config.kokoroVoice), aligner);
+      break;
+    case "gemini-tts":
+      tts = new AlignedTTSProvider(new GeminiTTS(undefined, k["GOOGLE_API_KEY"]), aligner);
+      break;
+    case "openai-tts":
+      tts = new AlignedTTSProvider(new OpenAITTS(undefined, k["OPENAI_API_KEY"]), aligner);
+      break;
+    case "inworld":
+      tts = new InworldTTS(undefined, undefined, k["INWORLD_TTS_API_KEY"]);
+      break;
+    default:
+      tts = new ElevenLabsTTS(undefined, k["ELEVENLABS_API_KEY"]);
+      break;
+  }
+
+  const imageGen: ImageProvider =
+    config.image === "openai"
+      ? new OpenAIImage(undefined, k["OPENAI_API_KEY"])
+      : new GeminiImage(undefined, k["GOOGLE_API_KEY"]);
+
+  // Build stock provider array: construct both if both keys are available
+  const stock: StockProvider[] = [];
+  const pexelsKey = k["PEXELS_API_KEY"] ?? process.env["PEXELS_API_KEY"];
+  const pixabayKey = k["PIXABAY_API_KEY"] ?? process.env["PIXABAY_API_KEY"];
+
+  // Primary provider first (from config or default to pexels)
+  const primary = config.stock ?? "pexels";
+  if (primary === "pixabay") {
+    if (pixabayKey) stock.push(new PixabayStock(pixabayKey));
+    if (pexelsKey) stock.push(new PexelsStock(pexelsKey));
+  } else {
+    if (pexelsKey) stock.push(new PexelsStock(pexelsKey));
+    if (pixabayKey) stock.push(new PixabayStock(pixabayKey));
+  }
+
+  // Build video provider array: construct available providers, primary first
+  const videoProviders: VideoProvider[] = [];
+  const googleKey = k["GOOGLE_API_KEY"] ?? process.env["GOOGLE_API_KEY"];
+  const falKey = k["FAL_API_KEY"] ?? process.env["FAL_API_KEY"];
+  const videoPrimary = config.video ?? (googleKey ? "gemini" : falKey ? "fal" : undefined);
+
+  if (videoPrimary === "fal") {
+    if (falKey) videoProviders.push(new FalVideo(undefined, falKey));
+    if (googleKey) videoProviders.push(new GeminiVideo(config.videoModel, googleKey));
+  } else if (videoPrimary === "gemini" || videoPrimary === undefined) {
+    if (googleKey) videoProviders.push(new GeminiVideo(config.videoModel, googleKey));
+    if (falKey) videoProviders.push(new FalVideo(undefined, falKey));
+  }
+
+  // Music provider: lyria requires GOOGLE_API_KEY, bundled is always available
+  const music: MusicProvider =
+    config.music === "lyria" ? new LyriaMusic(googleKey) : new BundledMusic();
+
+  return { llm, tts, imageGen, stock, videoProviders, music };
+}
+
+/** Create an AI SDK LanguageModel instance for VLM verification */
+export function createVerificationModel(
+  provider: LLMProviderKey,
+  model?: string,
+  apiKey?: string,
+): LanguageModel {
+  switch (provider) {
+    case "openai": {
+      const openai = apiKey ? createOpenAI({ apiKey }) : createOpenAI();
+      return openai(model ?? "gpt-4o");
+    }
+    case "gemini": {
+      // @ai-sdk/google looks for GOOGLE_GENERATIVE_AI_API_KEY by default,
+      // but OpenReels standardizes on GOOGLE_API_KEY across all providers.
+      const key = apiKey ?? process.env["GOOGLE_API_KEY"];
+      const google = key ? createGoogleGenerativeAI({ apiKey: key }) : createGoogleGenerativeAI();
+      return google(model ?? "gemini-2.5-flash");
+    }
+    case "openrouter": {
+      const openrouter = apiKey ? createOpenRouter({ apiKey }) : createOpenRouter();
+      return openrouter(model ?? "anthropic/claude-sonnet-4");
+    }
+    case "openai-compatible": {
+      const baseUrl = process.env["OPENREELS_LLM_BASE_URL"];
+      if (!baseUrl) {
+        // BYOK path: base URL was passed via job keys, not env var.
+        // Fall back to Anthropic for stock verification (needs VLM).
+        const antKey = process.env["ANTHROPIC_API_KEY"];
+        if (!antKey) {
+          throw new Error(
+            "Stock verification requires a VLM. Set OPENREELS_LLM_BASE_URL or ANTHROPIC_API_KEY, or use --no-stock-verify.",
+          );
+        }
+        console.warn(
+          `[openai-compatible] Using Anthropic for stock verification (VLM). Set OPENREELS_LLM_BASE_URL to use your own endpoint.`,
+        );
+        const anthropic = createAnthropic({ apiKey: antKey });
+        return anthropic(model ?? "claude-sonnet-4-6");
+      }
+      const compat = createOpenAICompatible({
+        name: "openreels-custom",
+        baseURL: baseUrl,
+        ...(apiKey ? { apiKey } : {}),
+      });
+      return compat(model ?? "gpt-4o");
+    }
+    default: {
+      const anthropic = apiKey ? createAnthropic({ apiKey }) : createAnthropic();
+      return anthropic(model ?? "claude-sonnet-4-6");
+    }
+  }
+}
+
+
+------------------------------------------------------------------------------------------------------------------------
+ Get-ChildItem src\config; Get-Content src\config\*.ts
+
+
+    Directory: D:\OpenReels\src\config
+
+
+Mode                 LastWriteTime         Length Name
+----                 -------------         ------ ----
+d-----        11/20/2026   6:21 PM                archetypes
+-a----        11/20/2026   6:21 PM           3494 archetype-registry.test.ts
+-a----        11/20/2026   6:21 PM           2492 archetype-registry.ts
+-a----        11/20/2026   6:21 PM           1078 platforms.ts
+-a----        11/20/2026   6:21 PM           2505 playbook.test.ts
+-a----        11/20/2026   6:21 PM           1844 playbook.ts
+import { describe, expect, it } from "vitest";
+import { getArchetype, listArchetypes } from "./archetype-registry.js";
+
+describe("listArchetypes", () => {
+  it("returns all 14 archetype names", () => {
+    const names = listArchetypes();
+    expect(names).toHaveLength(14);
+    expect(names).toContain("editorial_caricature");
+    expect(names).toContain("warm_narrative");
+    expect(names).toContain("studio_realism");
+    expect(names).toContain("infographic");
+    expect(names).toContain("anime_illustration");
+    expect(names).toContain("pastoral_watercolor");
+    expect(names).toContain("comic_book");
+    expect(names).toContain("gothic_fantasy");
+    expect(names).toContain("vintage_snapshot");
+    expect(names).toContain("surreal_dreamscape");
+    expect(names).toContain("warm_editorial");
+    expect(names).toContain("cinematic_documentary");
+    expect(names).toContain("moody_cinematic");
+    expect(names).toContain("bold_illustration");
+  });
+});
+
+describe("getArchetype", () => {
+  it("returns a valid config for a known archetype", () => {
+    const config = getArchetype("editorial_caricature");
+    expect(config.captionStyle).toBe("bold_outline");
+    expect(config.colorPalette).toHaveProperty("background");
+    expect(config.colorPalette).toHaveProperty("accent");
+    expect(config.colorPalette).toHaveProperty("text");
+    expect(config.textCardFont).toBeTruthy();
+    expect(typeof config.motionIntensity).toBe("number");
+    expect(config.artStyle).toBeTruthy();
+    expect(config.visualColorPalette).toBeInstanceOf(Array);
+    expect(config.visualColorPalette.length).toBe(5);
+  });
+
+  it("has a valid scenePacing tier for all archetypes", () => {
+    const validTiers = ["fast", "moderate", "cinematic"];
+    for (const name of listArchetypes()) {
+      const config = getArchetype(name);
+      expect(validTiers).toContain(config.scenePacing);
+    }
+  });
+
+  it("classifies archetypes into expected tiers", () => {
+    expect(getArchetype("infographic").scenePacing).toBe("fast");
+    expect(getArchetype("bold_illustration").scenePacing).toBe("fast");
+    expect(getArchetype("comic_book").scenePacing).toBe("fast");
+    expect(getArchetype("editorial_caricature").scenePacing).toBe("moderate");
+    expect(getArchetype("warm_editorial").scenePacing).toBe("moderate");
+    expect(getArchetype("cinematic_documentary").scenePacing).toBe("cinematic");
+    expect(getArchetype("warm_narrative").scenePacing).toBe("cinematic");
+  });
+
+  it("has valid transition defaults for all archetypes", () => {
+    const validTransitions = ["none", "crossfade", "slide_left", "slide_right", "wipe", "flip"];
+    for (const name of listArchetypes()) {
+      const config = getArchetype(name);
+      expect(validTransitions).toContain(config.defaultTransition);
+      expect(config.transitionDurationFrames).toBeGreaterThanOrEqual(5);
+      expect(config.transitionDurationFrames).toBeLessThanOrEqual(30);
+    }
+  });
+
+  it("throws for an unknown archetype", () => {
+    expect(() => getArchetype("nonexistent")).toThrowError(/Unknown archetype/);
+    expect(() => getArchetype("nonexistent")).toThrowError(/Available/);
+  });
+
+  it("returns distinct configs for different archetypes", () => {
+    const a = getArchetype("editorial_caricature");
+    const b = getArchetype("infographic");
+    expect(a.captionStyle).not.toBe(b.captionStyle);
+    expect(a.artStyle).not.toBe(b.artStyle);
+  });
+});
+import type { ArchetypeConfig } from "../schema/archetype.js";
+import animeIllustration from "./archetypes/anime-illustration.json" with { type: "json" };
+import boldIllustration from "./archetypes/bold-illustration.json" with { type: "json" };
+import cinematicDocumentary from "./archetypes/cinematic-documentary.json" with { type: "json" };
+import comicBook from "./archetypes/comic-book.json" with { type: "json" };
+import editorialCaricature from "./archetypes/editorial-caricature.json" with { type: "json" };
+import gothicFantasy from "./archetypes/gothic-fantasy.json" with { type: "json" };
+import infographic from "./archetypes/infographic.json" with { type: "json" };
+import moodyCinematic from "./archetypes/moody-cinematic.json" with { type: "json" };
+import pastoralWatercolor from "./archetypes/pastoral-watercolor.json" with { type: "json" };
+import studioRealism from "./archetypes/studio-realism.json" with { type: "json" };
+import surrealDreamscape from "./archetypes/surreal-dreamscape.json" with { type: "json" };
+import vintageSnapshot from "./archetypes/vintage-snapshot.json" with { type: "json" };
+import warmEditorial from "./archetypes/warm-editorial.json" with { type: "json" };
+import warmNarrative from "./archetypes/warm-narrative.json" with { type: "json" };
+
+const ARCHETYPES: Record<string, ArchetypeConfig> = {
+  editorial_caricature: editorialCaricature as ArchetypeConfig,
+  warm_narrative: warmNarrative as ArchetypeConfig,
+  studio_realism: studioRealism as ArchetypeConfig,
+  infographic: infographic as ArchetypeConfig,
+  anime_illustration: animeIllustration as ArchetypeConfig,
+  pastoral_watercolor: pastoralWatercolor as ArchetypeConfig,
+  comic_book: comicBook as ArchetypeConfig,
+  gothic_fantasy: gothicFantasy as ArchetypeConfig,
+  vintage_snapshot: vintageSnapshot as ArchetypeConfig,
+  surreal_dreamscape: surrealDreamscape as ArchetypeConfig,
+  warm_editorial: warmEditorial as ArchetypeConfig,
+  cinematic_documentary: cinematicDocumentary as ArchetypeConfig,
+  moody_cinematic: moodyCinematic as ArchetypeConfig,
+  bold_illustration: boldIllustration as ArchetypeConfig,
+};
+
+export function getArchetype(name: string): ArchetypeConfig {
+  const config = ARCHETYPES[name];
+  if (!config) {
+    throw new Error(`Unknown archetype: ${name}. Available: ${Object.keys(ARCHETYPES).join(", ")}`);
+  }
+  return config;
+}
+
+export function listArchetypes(): string[] {
+  return Object.keys(ARCHETYPES);
+}
+export interface PlatformConfig {
+  width: number;
+  height: number;
+  fps: number;
+  maxDurationSeconds: number;
+  recommendedDurationSeconds: { min: number; max: number };
+  codec: "h264" | "h265";
+}
+
+export const PLATFORMS: Record<string, PlatformConfig> = {
+  youtube: {
+    width: 1080,
+    height: 1920,
+    fps: 30,
+    maxDurationSeconds: 60,
+    recommendedDurationSeconds: { min: 40, max: 55 },
+    codec: "h264",
+  },
+  tiktok: {
+    width: 1080,
+    height: 1920,
+    fps: 30,
+    maxDurationSeconds: 180,
+    recommendedDurationSeconds: { min: 40, max: 60 },
+    codec: "h264",
+  },
+  instagram: {
+    width: 1080,
+    height: 1920,
+    fps: 30,
+    maxDurationSeconds: 90,
+    recommendedDurationSeconds: { min: 40, max: 55 },
+    codec: "h264",
+  },
+};
+
+export function getPlatformConfig(platform: string): PlatformConfig {
+  const config = PLATFORMS[platform];
+  if (!config) {
+    throw new Error(
+      `Unknown platform: ${platform}. Available: ${Object.keys(PLATFORMS).join(", ")}`,
+    );
+  }
+  return config;
+}
+import { describe, expect, it } from "vitest";
+import { loadPlaybookSections, parseSections } from "./playbook.js";
+
+describe("parseSections", () => {
+  it("parses multiple ## sections correctly", () => {
+    const content = `# Title
+
+## Section One
+
+Content of section one.
+
+## Section Two
+
+Content of section two.
+More content here.
+`;
+    const sections = parseSections(content);
+    expect(Object.keys(sections)).toEqual(["Section One", "Section Two"]);
+    expect(sections["Section One"]).toContain("Content of section one.");
+    expect(sections["Section Two"]).toContain("Content of section two.");
+    expect(sections["Section Two"]).toContain("More content here.");
+  });
+
+  it("keeps ### sub-headers within parent ## section", () => {
+    const content = `## Parent Section
+
+Intro text.
+
+### Sub Section A
+
+Sub content A.
+
+### Sub Section B
+
+Sub content B.
+
+## Next Section
+
+Next content.
+`;
+    const sections = parseSections(content);
+    expect(Object.keys(sections)).toEqual(["Parent Section", "Next Section"]);
+    expect(sections["Parent Section"]).toContain("### Sub Section A");
+    expect(sections["Parent Section"]).toContain("Sub content A.");
+    expect(sections["Parent Section"]).toContain("### Sub Section B");
+    expect(sections["Parent Section"]).toContain("Sub content B.");
+  });
+
+  it("returns empty map for empty content", () => {
+    expect(parseSections("")).toEqual({});
+  });
+
+  it("returns empty map for content without ## headers", () => {
+    expect(parseSections("# Title\n\nSome text without ## headers.")).toEqual({});
+  });
+
+  it("handles a single section", () => {
+    const content = `## Only Section
+
+Only content.
+`;
+    const sections = parseSections(content);
+    expect(Object.keys(sections)).toEqual(["Only Section"]);
+    expect(sections["Only Section"]).toContain("Only content.");
+  });
+});
+
+describe("loadPlaybookSections", () => {
+  it("extracts requested sections from the playbook", () => {
+    const result = loadPlaybookSections(["Critic Rubric"]);
+    expect(result).toContain("## Critic Rubric");
+    expect(result).toContain("Hook Strength");
+    expect(result).toContain("Scoring Formula");
+  });
+
+  it("throws on missing section with available sections list", () => {
+    expect(() => loadPlaybookSections(["Nonexistent Section"])).toThrowError(/not found/);
+    expect(() => loadPlaybookSections(["Nonexistent Section"])).toThrowError(/Available/);
+  });
+});
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+const PLAYBOOK_PATH = path.join(process.cwd(), "prompts", "playbook.md");
+
+/**
+ * Load the full playbook content.
+ */
+export function loadPlaybook(): string {
+  try {
+    return fs.readFileSync(PLAYBOOK_PATH, "utf-8");
+  } catch {
+    throw new Error(`Playbook not found at ${PLAYBOOK_PATH}. Ensure prompts/playbook.md exists.`);
+  }
+}
+
+/**
+ * Extract specific ## sections from the playbook by header name.
+ * Returns the concatenated content of all requested sections.
+ */
+export function loadPlaybookSections(names: string[]): string {
+  const content = loadPlaybook();
+  const sections = parseSections(content);
+
+  if (Object.keys(sections).length === 0) {
+    throw new Error("Playbook has no ## sections.");
+  }
+
+  const parts: string[] = [];
+  for (const name of names) {
+    const section = sections[name];
+    if (!section) {
+      const available = Object.keys(sections).join(", ");
+      throw new Error(`Playbook section '${name}' not found. Available: ${available}`);
+    }
+    parts.push(section);
+  }
+
+  return parts.join("\n\n");
+}
+
+/**
+ * Parse playbook content into a map of section name to section content.
+ * Splits on `## ` headers. Sub-headers (###) stay within the parent section.
+ */
+export function parseSections(content: string): Record<string, string> {
+  const pattern = /^## (.+)$/gm;
+  const matches = [...content.matchAll(pattern)];
+  const sections: Record<string, string> = {};
+
+  for (let i = 0; i < matches.length; i++) {
+    const match = matches[i]!;
+    const name = match[1]!.trim();
+    const start = match.index!;
+    const end = i + 1 < matches.length ? matches[i + 1]!.index! : content.length;
+    sections[name] = content.slice(start, end).trim();
+  }
+
+  return sections;
+}

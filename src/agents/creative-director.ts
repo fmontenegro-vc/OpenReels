@@ -15,6 +15,28 @@ const SYSTEM_PROMPT_PATH = path.join(process.cwd(), "prompts", "creative-directo
 // array because Gemini's structured-output API rejects minItems > 1 in JSON
 // Schema. Scene count is guided by pacing instructions in the prompt, then
 // enforced by DirectorScore.parse() (which keeps .min(3).max(16)).
+const CoercedMotion = z.preprocess((val) => {
+  const m = String(val ?? "").toLowerCase().trim();
+  if (["zoom_in", "zoom_out", "pan_right", "pan_left", "static"].includes(m)) return m;
+  if (m.includes("zoom") && m.includes("out")) return "zoom_out";
+  if (m.includes("zoom") || m.includes("push") || m.includes("in")) return "zoom_in";
+  if (m.includes("left")) return "pan_left";
+  if (m.includes("right") || m.includes("pan")) return "pan_right";
+  return "static";
+}, Motion);
+
+const CoercedTransition = z.preprocess((val) => {
+  if (val === null || val === undefined) return null;
+  const t = String(val).toLowerCase().trim();
+  if (["none", "crossfade", "slide_left", "slide_right", "wipe", "flip"].includes(t)) return t;
+  if (t.includes("fade") || t.includes("dissolve")) return "crossfade";
+  if (t.includes("left")) return "slide_left";
+  if (t.includes("right")) return "slide_right";
+  if (t.includes("wipe")) return "wipe";
+  if (t.includes("flip")) return "flip";
+  return "none";
+}, TransitionType.nullable());
+
 const DirectorScoreRaw = z.object({
   emotional_arc: z.string(),
   archetype: z.enum(listArchetypes() as [string, ...string[]]),
@@ -23,12 +45,50 @@ const DirectorScoreRaw = z.object({
     z.object({
       visual_type: VisualType,
       visual_prompt: z.string(),
-      motion: Motion,
+      motion: CoercedMotion,
       script_line: z.string(),
-      transition: TransitionType.nullable(),
+      transition: CoercedTransition,
     }),
   ),
 });
+
+
+//Normalization for director data
+const VALID_MOTIONS = new Set(["zoom_in", "zoom_out", "pan_right", "pan_left", "static"]);
+const VALID_TRANSITIONS = new Set(["none", "crossfade", "slide_left", "slide_right", "wipe", "flip"]);
+
+function normalizeDirectorData(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return raw;
+  const obj = raw as Record<string, unknown>;
+  if (Array.isArray(obj.scenes)) {
+    obj.scenes = obj.scenes.map((s) => {
+      if (!s || typeof s !== "object") return s;
+      const scene = { ...(s as Record<string, unknown>) };
+      const m = String(scene.motion ?? "").toLowerCase();
+      if (!VALID_MOTIONS.has(m)) {
+        if (m.includes("zoom") && m.includes("out")) scene.motion = "zoom_out";
+        else if (m.includes("zoom") || m.includes("push") || m.includes("in")) scene.motion = "zoom_in";
+        else if (m.includes("left")) scene.motion = "pan_left";
+        else if (m.includes("right") || m.includes("pan")) scene.motion = "pan_right";
+        else scene.motion = "static";
+      }
+      if (scene.transition !== null && scene.transition !== undefined) {
+        const t = String(scene.transition).toLowerCase();
+        if (!VALID_TRANSITIONS.has(t)) {
+          if (t.includes("fade") || t.includes("dissolve")) scene.transition = "crossfade";
+          else if (t.includes("left")) scene.transition = "slide_left";
+          else if (t.includes("right")) scene.transition = "slide_right";
+          else if (t.includes("wipe")) scene.transition = "wipe";
+          else if (t.includes("flip")) scene.transition = "flip";
+          else scene.transition = "none";
+        }
+      }
+      return scene;
+    });
+  }
+  return obj;
+}
+
 
 export interface DirectorScoreOutput {
   data: DirectorScore;
@@ -122,7 +182,9 @@ If over budget, cut a scene rather than cramming.`;
       totalUsage.outputTokens += result.usage.outputTokens;
 
       // Validate with full DirectorScore (includes refinements like golden rule)
-      const validated = DirectorScore.parse(result.data);
+	  normalizeDirectorData(result.data)
+      //const validated = DirectorScore.parse(result.data);
+	  const validated = DirectorScore.parse(normalizeDirectorData(result.data));
       return { data: validated, usage: totalUsage };
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
@@ -268,7 +330,9 @@ Keep the same archetype. Maintain the GOLDEN RULE: never use the same visual_typ
       totalUsage.inputTokens += result.usage.inputTokens;
       totalUsage.outputTokens += result.usage.outputTokens;
 
-      const validated = DirectorScore.parse(result.data);
+      normalizeDirectorData(result.data)
+	  //const validated = DirectorScore.parse(result.data);
+	  const validated = DirectorScore.parse(normalizeDirectorData(result.data));
 
       // Prevent archetype drift: the LLM may change the archetype during revision
       // despite prompt instructions. Force it back to the original.

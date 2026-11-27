@@ -115,8 +115,8 @@ export function parseArgs(): CLIOptions {
     )
     .addOption(
       new Option("-i, --image-provider <provider>", "Image generation provider")
-        .choices(["gemini", "openai"])
-        .default("gemini"),
+        .choices(["gemini", "openai", "comfyui"])
+        .default("comfyui"),
     )
     .addOption(
       new Option("--tts-provider <provider>", "TTS provider")

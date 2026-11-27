@@ -70,6 +70,7 @@ export interface PipelineOptions {
   noVideo?: boolean;
   direction?: string;
   replayScore?: DirectorScore;
+  searchProvider?: string;
 }
 
 export interface PipelineResult {

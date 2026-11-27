@@ -149,19 +149,21 @@ async function generateAIImage(
 ): Promise<VisualAssetResult> {
   let prompt = visualPrompt;
   let usage: LLMUsage | null = null;
-  try {
-    const optimized = await optimizeImagePrompt(
-      opts.llm,
-      visualPrompt,
-      scriptLine,
-      sceneIndex,
-      totalScenes,
-      archetype,
-    );
-    prompt = optimized.prompt;
-    usage = optimized.usage;
-  } catch (err) {
-    console.warn(`[visuals] Scene ${sceneIndex} prompt optimization failed, using original: ${err}`);
+  if (opts.imageProvider !== "comfyui") {
+    try {
+      const optimized = await optimizeImagePrompt(
+        opts.llm,
+        visualPrompt,
+        scriptLine,
+        sceneIndex,
+        totalScenes,
+        archetype,
+      );
+      prompt = optimized.prompt;
+      usage = optimized.usage;
+    } catch (err) {
+      console.warn(`[visuals] Scene ${sceneIndex} prompt optimization failed, using original: ${err}`);
+    }
   }
 
   try {
@@ -384,7 +386,7 @@ function buildPipelineWorkflow(
       cb.onStageStart?.("research");
       const start = Date.now();
       try {
-        const output = await research(opts.llm, inputData.topic);
+        const output = await research(opts.llm, inputData.topic, opts.searchProvider);
         llmUsages.push(output.usage);
         const dur = (Date.now() - start) / 1000;
         cb.onStageComplete?.("research", `${output.data.key_facts.length} facts`, dur);
@@ -542,6 +544,139 @@ function buildPipelineWorkflow(
 
       // Use the highest-scoring revision
       score = bestScore;
+	  
+	  // ── Translate script lines to Spanish when WHISPER_LANGUAGE=spanish ──
+      if (process.env.WHISPER_LANGUAGE === "spanish") {
+        const baseUrl =
+          process.env.OPENREELS_LLM_BASE_URL || "http://host.docker.internal:11434/v1";
+        const model = process.env.OPENREELS_LLM_MODEL || "gemma4-json";
+
+        const linesToTranslate = score.scenes.map((s, idx) => `${idx + 1}. ${s.script_line}`).join("\n");
+
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            const resp = await fetch(`${baseUrl}/chat/completions`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: "Bearer ollama",
+              },
+              body: JSON.stringify({
+                model,
+                temperature: 0.3,
+                messages: [
+                  {
+                    role: "system",
+                    content: [
+                      "Translate each numbered English voiceover line into natural, punchy Argentinian Spanish (español rioplatense) for a vertical short video.",
+                      "Rules:",
+                      "- Use authentic Argentinian voseo (vos tenés, mirá, fijate, imaginá, pensá, sabés) instead of tú.",
+                      "- Use natural Argentine phrasing and vocabulary (e.g., tipo, re, posta, increíble, flashero) when it fits the tone, without forcing cheesy stereotypes.",
+                      "- Keep sentences concise and rhythmic for spoken narration.",
+                      "- Preserve the exact numbering (1., 2., etc.) and return ONLY the translated numbered lines with no quotes or extra commentary.",
+                      "",
+                      "Example:",
+                      "1. Imagine you wake up on Mars with zero oxygen.",
+                      "-> 1. Imaginá que te despertás en Marte sin una gota de oxígeno.",
+                    ].join("\n"),
+                  },
+                  { role: "user", content: linesToTranslate },
+                ],
+              }),
+            });
+
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const data = (await resp.json()) as {
+              choices?: Array<{ message?: { content?: string } }>;
+            };
+            const content = data.choices?.[0]?.message?.content?.trim() ?? "";
+            const translatedLines = content
+              .split("\n")
+              .map((line) => line.replace(/^\d+\.\s*/, "").replace(/^["'«]|["'»]$/g, "").trim())
+              .filter(Boolean);
+
+            if (translatedLines.length === score.scenes.length) {
+              score.scenes.forEach((scene, idx) => {
+                scene.script_line = translatedLines[idx]!;
+              });
+              break;
+            }
+          } catch (err) {
+            console.warn(`[director] Spanish batch translation attempt ${attempt} failed: ${err}`);
+            if (attempt < 3) await new Promise((r) => setTimeout(r, 2000));
+          }
+        }
+      }
+	  
+	  // ── Expand shallow Director visual_prompts into rich, cohesive Krea 2 descriptions ──
+      if (opts.imageProvider === "comfyui" && score.scenes.length > 0) {
+        const CoercedString = z.preprocess((val) => {
+          if (typeof val === "string") return val;
+          if (val && typeof val === "object") {
+            const obj = val as Record<string, unknown>;
+            const candidate =
+              obj.visual_prompt ?? obj.prompt ?? obj.description ?? obj.text ?? Object.values(obj).find((v) => typeof v === "string");
+            if (typeof candidate === "string") return candidate;
+            return JSON.stringify(val);
+          }
+          return String(val ?? "");
+        }, z.string());
+
+        const KreaPromptSchema = z.object({
+          visual_style_bible: CoercedString,
+          visual_prompts: z.array(CoercedString),
+        });
+
+        const kreaSystemPrompt = `You are an elite cinematographer and AI image prompt director specializing in Krea 2 (Flux-architecture natural-language image generation).
+Transform shallow scene descriptions into vivid, cohesive, 55-to-85-word English natural-language image prompts while preserving each scene's exact narrative meaning.
+
+STRICT RULES FOR KREA 2:
+1. Establish ONE cohesive visual identity across all scenes first (consistent medium/film stock, color palette, and atmospheric tone matching "${score.emotional_arc}" and mood "${score.music_mood}").
+2. Write in flowing, concrete English prose sentences—NEVER comma-separated tag lists, buzzwords ("8k", "masterpiece", "photorealistic", "hyperrealistic", "ultra detailed"), prompt weights "(word:1.2)", or negative phrasing ("no blur", "no people").
+3. Order every prompt by visual priority:
+   - Main Subject & Concrete Action/Materials (specific textures, posture, objects, facial expression or physical state)
+   - Spatial Depth (foreground, midground, background environment details)
+   - Light Map (specific light source, direction, warmth/coolness, shadow behavior)
+   - Camera & Finish (lens focal length like 35mm or 85mm, shallow or deep depth of field, vertical 9:16 framing, film grain or medium)
+4. Keep visual_prompts in English (the image encoder is English-native), even if script_line is in Spanish.
+5. Return the EXACT same number of visual_prompts (${score.scenes.length}) in the exact same order.`;
+
+        const sceneSummary = score.scenes
+          .map(
+            (s, idx) =>
+              `Scene ${idx + 1} [${s.visual_type}, motion=${s.motion}]:\n  Narration: "${s.script_line}"\n  Draft visual_prompt: "${s.visual_prompt}"`,
+          )
+          .join("\n\n");
+
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const embellished = await opts.llm.generate({
+              systemPrompt: kreaSystemPrompt,
+              userMessage: `Topic: "${inputData.topic}"\nArchetype: ${score.archetype}\nEmotional Arc: ${score.emotional_arc}\n\nExpand these ${score.scenes.length} draft prompts into rich Krea 2 prompts:\n\n${sceneSummary}`,
+              schema: KreaPromptSchema,
+              enableWebSearch: false,
+            });
+            llmUsages.push(embellished.usage);
+
+            if (embellished.data.visual_prompts.length === score.scenes.length) {
+              score = {
+                ...score,
+                scenes: score.scenes.map((s, idx) => ({
+                  ...s,
+                  visual_prompt: embellished.data.visual_prompts[idx]?.trim() || s.visual_prompt,
+                })),
+              };
+              console.log(
+                `[director] Embellished ${score.scenes.length} visual prompts for Krea 2 (style: ${embellished.data.visual_style_bible.slice(0, 90)}...)`,
+              );
+              break;
+            }
+          } catch (err) {
+            console.warn(`[director] Krea prompt embellishment attempt ${attempt} failed: ${err}`);
+          }
+        }
+      }
+	  
 
       // ── Store final score on shared closure state ──
       directorResult.score = score;
@@ -647,17 +782,115 @@ function buildPipelineWorkflow(
       });
 
       // Run visual asset resolution and music generation in parallel
-      const scenePromise = Promise.all(
-        score.scenes.map(async (scene, i) => {
-          try {
-            const sceneDuration = sceneDurations[i];
-            return await resolveVisualAsset(scene, i, totalScenes, assetsDir, opts, archetype, cb, sceneDuration);
-          } catch (err) {
-            cb.onProgress?.("visuals", { type: "asset_failed", scene: i, error: String(err) });
-            return { path: null, usage: null, durationSeconds: null } as VisualAssetResult;
+	  // Commented out to run in parallell
+      //const scenePromise = Promise.all(
+      //  score.scenes.map(async (scene, i) => {
+      //    try {
+      //      const sceneDuration = sceneDurations[i];
+      //      return await resolveVisualAsset(scene, i, totalScenes, assetsDir, opts, archetype, cb, sceneDuration);
+      //    } catch (err) {
+      //      cb.onProgress?.("visuals", { type: "asset_failed", scene: i, error: String(err) });
+      //      return { path: null, usage: null, durationSeconds: null } as VisualAssetResult;
+      //    }
+      //  }),
+      //);
+	  //-------------------------------------------------------
+	  //
+	  
+	  // Run visual asset resolution in two passes to separate image & video VRAM usage:
+      // Pass 1: All still images (ai_image, stock, and ai_video Phase-1 seed frames)
+      const pendingVideos: Array<{
+        index: number;
+        scene: DirectorScore["scenes"][number];
+        imgPath: string;
+        imgUsage: LLMUsage | null;
+        imageGenTimeMs: number;
+        sceneDuration?: number;
+      }> = [];
+
+      const scenePromise = (async () => {
+        const results = await Promise.all(
+          score.scenes.map(async (scene, i): Promise<VisualAssetResult> => {
+            try {
+              const sceneDuration = sceneDurations[i];
+              if (scene.visual_type === "ai_video") {
+                if (!opts.videoProviders?.length) {
+                  return await generateAIImage(opts, scene.visual_prompt, scene.script_line, i, totalScenes, archetype, assetsDir);
+                }
+                const imageStart = Date.now();
+                const imgResult = await generateAIImage(opts, scene.visual_prompt, scene.script_line, i, totalScenes, archetype, assetsDir);
+                const imageGenTimeMs = Date.now() - imageStart;
+                pendingVideos.push({
+                  index: i,
+                  scene,
+                  imgPath: imgResult.path!,
+                  imgUsage: imgResult.usage,
+                  imageGenTimeMs,
+                  sceneDuration,
+                });
+                // Temporary fallback result in case Pass 2 video generation fails
+                return imgResult;
+              }
+              return await resolveVisualAsset(scene, i, totalScenes, assetsDir, opts, archetype, cb, sceneDuration);
+            } catch (err) {
+              cb.onProgress?.("visuals", { type: "asset_failed", scene: i, error: String(err) });
+              return { path: null, usage: null, durationSeconds: null } as VisualAssetResult;
+            }
+          }),
+        );
+
+        // Pass 2: Unload image models from ComfyUI VRAM, then generate AI videos sequentially
+        if (pendingVideos.length > 0) {
+          const comfyUrl = (process.env["COMFYUI_URL"] ?? "http://host.docker.internal:8000").replace(/\/$/, "");
+          await fetch(`${comfyUrl}/free`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ unload_models: true, free_memory: true }),
+          }).catch(() => {});
+		  
+		  await fetch("http://host.docker.internal:11434/api/generate", {
+		    method: "POST",
+		    headers: { "Content-Type": "application/json" },
+		    body: JSON.stringify({ model: "gemma4-json", keep_alive: 0 }),
+	      }).catch(() => {});
+
+          for (const item of pendingVideos) {
+            try {
+              const imageBuffer = fs.readFileSync(item.imgPath);
+              const videoResult = await resolveAIVideo(
+                item.scene,
+                { path: item.imgPath, buffer: imageBuffer, usage: item.imgUsage },
+                item.index,
+                assetsDir,
+                {
+                  videoProviders: opts.videoProviders!,
+                  llm: opts.llm,
+                  archetype,
+                  callbacks: cb,
+                  totalScenes,
+                  sceneDurationSeconds: item.sceneDuration,
+                },
+              );
+              if (videoResult.videoResolution) {
+                videoResult.videoResolution.imageGenTimeMs = item.imageGenTimeMs;
+              }
+              results[item.index] = {
+                path: videoResult.path,
+                usage: videoResult.usage,
+                durationSeconds: videoResult.durationSeconds,
+                videoResolution: videoResult.videoResolution,
+                prompterUsage: videoResult.prompterUsage ?? null,
+              };
+            } catch (err) {
+              console.warn(`[visuals] Scene ${item.index} AI video failed, keeping seed image: ${err}`);
+            }
           }
-        }),
-      );
+        }
+
+        return results;
+      })();
+	  // End parallel run
+	  //--------------------------------------------------------------
 
       const musicPromise = resolveMusic(score, sceneDurations, {
         musicProvider: opts.musicProvider!,

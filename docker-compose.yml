@@ -14,6 +14,11 @@ services:
     environment:
       - REDIS_URL=redis://redis:6379
       - JOBS_DIR=/app/jobs
+      - COMFYUI_URL=http://host.docker.internal:8000
+      - COMFYUI_IMAGE_WORKFLOW=/app/workflows/image_api.json
+      - COMFYUI_VIDEO_WORKFLOW=/app/workflows/video_api.json
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - jobs-data:/app/jobs
     restart: unless-stopped
@@ -22,6 +27,13 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
 
   worker:
     build: .
@@ -32,11 +44,15 @@ services:
     environment:
       - REDIS_URL=redis://redis:6379
       - JOBS_DIR=/app/jobs
+      - COMFYUI_URL=http://host.docker.internal:8000
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     shm_size: "2gb"
     volumes:
       - jobs-data:/app/jobs
-      - ./output:/output
+      - ./output:/app/output
       - openreels-cache:/root/.openreels/cache
+      - ./workflows:/app/workflows
     restart: unless-stopped
 
 volumes:

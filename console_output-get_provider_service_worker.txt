@@ -1,0 +1,1109 @@
+ Get-Content src\schema\providers.ts, src\server.ts, src\worker.ts
+import type { z } from "zod";
+import type { MusicMood } from "./director-score.js";
+
+export type LLMProviderKey = "anthropic" | "openai" | "gemini" | "openrouter" | "openai-compatible";
+export type SearchProviderKey = "native" | "tavily" | "none";
+export type TTSProviderKey = "elevenlabs" | "inworld" | "kokoro" | "gemini-tts" | "openai-tts";
+export type ImageProviderKey = "gemini" | "openai";
+export type StockProviderKey = "pexels" | "pixabay";
+export type VideoProviderKey = "gemini" | "fal";
+export type MusicProviderKey = "bundled" | "lyria";
+
+export interface LLMUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface LLMResult<T> {
+  data: T;
+  usage: LLMUsage;
+}
+
+export interface LLMProvider {
+  readonly id: LLMProviderKey;
+  generate<T extends z.ZodType>(opts: {
+    systemPrompt: string;
+    userMessage: string;
+    schema: T;
+    enableWebSearch?: boolean;
+  }): Promise<LLMResult<z.infer<T>>>;
+}
+
+export interface TTSProvider {
+  generate(text: string): Promise<TTSResult>;
+}
+
+export interface TTSResult {
+  audio: Buffer;
+  words: WordTimestamp[];
+}
+
+export interface WordTimestamp {
+  word: string;
+  start: number;
+  end: number;
+}
+
+export interface ImageProvider {
+  generate(prompt: string, style?: string): Promise<Buffer>;
+}
+
+export interface StockCandidate {
+  url: string;
+  width: number;
+  height: number;
+  duration?: number; // seconds, for video
+  id: string; // provider-specific ID for dedup
+}
+
+export interface StockAsset {
+  filePath: string;
+  width: number;
+  height: number;
+  duration?: number; // seconds, for video
+}
+
+export interface StockProvider {
+  searchVideo(query: string): Promise<StockCandidate[]>;
+  searchImage(query: string): Promise<StockCandidate[]>;
+  download(candidate: StockCandidate): Promise<StockAsset>;
+}
+
+export interface VideoProvider {
+  readonly supportedDurations: number[];
+  generate(opts: {
+    sourceImage: Buffer;
+    prompt: string;
+    durationSeconds?: number;
+    aspectRatio?: string;
+    negativePrompt?: string;
+  }): Promise<VideoResult>;
+}
+
+export interface VideoResult {
+  filePath: string;
+  durationSeconds: number;
+}
+
+export interface MusicProvider {
+  generate(prompt: string, mood: MusicMood): Promise<MusicResult>;
+}
+
+export interface MusicResult {
+  filePath: string;
+  durationSeconds?: number;
+  metadata?: Record<string, unknown>;
+}
+import * as fs from "node:fs";
+import * as path from "node:path";
+import cors from "@fastify/cors";
+import fastifyStatic from "@fastify/static";
+import { Queue, QueueEvents } from "bullmq";
+import Fastify from "fastify";
+import IORedis from "ioredis";
+import { PACING_CONFIG } from "./agents/creative-director.js";
+import { getArchetype, listArchetypes } from "./config/archetype-registry.js";
+import { PLATFORMS } from "./config/platforms.js";
+import { DirectorScore } from "./schema/director-score.js";
+import type { SearchProviderKey } from "./schema/providers.js";
+
+const REDIS_URL = process.env["REDIS_URL"] ?? "redis://localhost:6379";
+const PORT = Number(process.env["PORT"] ?? 3000);
+const HOST = process.env["HOST"] ?? "0.0.0.0";
+const JOBS_DIR = process.env["JOBS_DIR"] ?? path.join(process.cwd(), "jobs");
+const MAX_JOBS = process.env["MAX_JOBS"] ? Number(process.env["MAX_JOBS"]) : 0;
+const WEB_DIST = path.join(process.cwd(), "web", "dist");
+
+// Ensure jobs directory exists
+fs.mkdirSync(JOBS_DIR, { recursive: true });
+
+/** Validate job ID to prevent path traversal â€” must be alphanumeric/hyphen/underscore only */
+function isValidJobId(id: string): boolean {
+  return /^[\w-]+$/.test(id);
+}
+
+const redis = new IORedis(REDIS_URL, { maxRetriesPerRequest: null });
+const queue = new Queue("openreels", { connection: redis });
+const queueEvents = new QueueEvents("openreels", { connection: redis.duplicate() });
+
+const app = Fastify({ logger: true });
+
+await app.register(cors, { origin: true });
+
+// Serve job artifacts from the jobs directory
+await app.register(fastifyStatic, {
+  root: JOBS_DIR,
+  prefix: "/api/v1/jobs/",
+  serve: false, // we handle serving manually for path traversal protection
+});
+
+// --- Health check ---
+app.get("/api/v1/health", async () => {
+  let redisOk = false;
+  try {
+    await redis.ping();
+    redisOk = true;
+  } catch {}
+
+  const jobsDirStats = fs.statSync(JOBS_DIR, { throwIfNoEntry: false });
+
+  return {
+    status: redisOk ? "healthy" : "degraded",
+    redis: redisOk ? "connected" : "disconnected",
+    jobsDir: jobsDirStats ? "exists" : "missing",
+    keys: {
+      ANTHROPIC_API_KEY: !!process.env["ANTHROPIC_API_KEY"],
+      OPENAI_API_KEY: !!process.env["OPENAI_API_KEY"],
+      GOOGLE_API_KEY: !!process.env["GOOGLE_API_KEY"],
+      ELEVENLABS_API_KEY: !!process.env["ELEVENLABS_API_KEY"],
+      INWORLD_TTS_API_KEY: !!process.env["INWORLD_TTS_API_KEY"],
+      PEXELS_API_KEY: !!process.env["PEXELS_API_KEY"],
+      PIXABAY_API_KEY: !!process.env["PIXABAY_API_KEY"],
+    },
+  };
+});
+
+// --- Aggregate stats ---
+app.get("/api/v1/stats", async () => {
+  if (!fs.existsSync(JOBS_DIR)) {
+    return { totalJobs: 0, completedJobs: 0, failedJobs: 0, activeJobs: 0, totalCost: 0 };
+  }
+
+  let totalJobs = 0;
+  let completedJobs = 0;
+  let failedJobs = 0;
+  let activeJobs = 0;
+  let totalCost = 0;
+
+  const dirs = fs.readdirSync(JOBS_DIR, { withFileTypes: true }).filter((d) => d.isDirectory());
+  await Promise.all(
+    dirs.map(async (d) => {
+      const metaPath = path.join(JOBS_DIR, d.name, "meta.json");
+      try {
+        const raw = await fs.promises.readFile(metaPath, "utf-8");
+        const meta = JSON.parse(raw);
+        totalJobs++;
+        if (meta.status === "completed") {
+          completedJobs++;
+          const cost = meta.actualCost?.totalCost ?? meta.costEstimate?.totalCost ?? 0;
+          totalCost += cost;
+        } else if (meta.status === "failed" || meta.status === "cancelled") {
+          failedJobs++;
+        } else if (meta.status === "running" || meta.status === "queued") {
+          activeJobs++;
+        }
+      } catch {}
+    }),
+  );
+
+  return {
+    totalJobs,
+    completedJobs,
+    failedJobs,
+    activeJobs,
+    totalCost: Math.round(totalCost * 100) / 100,
+  };
+});
+
+// --- Archetypes ---
+app.get("/api/v1/archetypes", async () => {
+  const names = listArchetypes();
+  return names.map((name) => {
+    const config = getArchetype(name);
+    return {
+      name,
+      captionStyle: config.captionStyle,
+      artStyle: config.artStyle,
+      mood: config.mood,
+      colorPalette: config.colorPalette,
+      visualColorPalette: config.visualColorPalette,
+      scenePacing: config.scenePacing,
+      motionIntensity: config.motionIntensity,
+    };
+  });
+});
+
+// --- Platforms ---
+app.get("/api/v1/platforms", async () => {
+  return Object.entries(PLATFORMS).map(([name, config]) => ({
+    name,
+    width: config.width,
+    height: config.height,
+    fps: config.fps,
+    maxDurationSeconds: config.maxDurationSeconds,
+  }));
+});
+
+// --- Providers list ---
+app.get("/api/v1/providers", async () => ({
+  llm: [
+    { key: "anthropic", label: "Anthropic (Claude)" },
+    { key: "openai", label: "OpenAI (GPT)" },
+    { key: "gemini", label: "Google Gemini" },
+    { key: "openrouter", label: "OpenRouter" },
+    { key: "openai-compatible", label: "Custom (OpenAI-compatible)" },
+  ],
+  search: [
+    { key: "native", label: "Native (provider built-in)" },
+    { key: "tavily", label: "Tavily" },
+    { key: "none", label: "None (parametric knowledge)" },
+  ],
+  tts: [
+    { key: "elevenlabs", label: "ElevenLabs" },
+    { key: "inworld", label: "Inworld" },
+    { key: "kokoro", label: "Kokoro (Local)" },
+    { key: "gemini-tts", label: "Gemini TTS" },
+    { key: "openai-tts", label: "OpenAI TTS" },
+  ],
+  image: [
+    { key: "gemini", label: "Google Gemini" },
+    { key: "openai", label: "OpenAI (GPT Image)" },
+  ],
+  video: [
+    { key: "gemini", label: "Google Veo" },
+    { key: "fal", label: "fal.ai (Kling, Wan, etc.)" },
+  ],
+}));
+
+// --- Job creation ---
+interface CreateJobBody {
+  topic: string;
+  archetype?: string;
+  pacing?: string;
+  platform?: string;
+  dryRun?: boolean;
+  noMusic?: boolean;
+  noVideo?: boolean;
+  direction?: string;
+  score?: Record<string, unknown>;
+  providers?: {
+    llm?: string;
+    tts?: string;
+    image?: string;
+    stock?: string;
+    video?: string;
+    videoModel?: string;
+    music?: string;
+    llmModel?: string;
+    llmBaseUrl?: string;
+    searchProvider?: SearchProviderKey;
+  };
+  keys?: Record<string, string>;
+}
+
+app.post<{ Body: CreateJobBody }>("/api/v1/jobs", async (request, reply) => {
+  const { topic, archetype, pacing, platform, dryRun, noMusic, noVideo, direction, score, providers, keys } =
+    request.body ?? {};
+
+  if (!topic || typeof topic !== "string" || topic.trim().length === 0) {
+    return reply.status(400).send({ error: "topic is required" });
+  }
+  if (topic.trim().length > 500) {
+    return reply.status(400).send({ error: "topic must be 500 characters or fewer" });
+  }
+
+  // Validate archetype if provided
+  if (archetype) {
+    try {
+      getArchetype(archetype);
+    } catch {
+      return reply.status(400).send({ error: `Unknown archetype: ${archetype}` });
+    }
+  }
+
+  // Validate pacing tier if provided
+  const validPacingTiers = Object.keys(PACING_CONFIG);
+  if (pacing && !validPacingTiers.includes(pacing)) {
+    return reply
+      .status(400)
+      .send({ error: `Unknown pacing tier: ${pacing}. Available: ${validPacingTiers.join(", ")}` });
+  }
+
+  // Validate platform if provided
+  const validPlatforms = Object.keys(PLATFORMS);
+  if (platform && !validPlatforms.includes(platform)) {
+    return reply
+      .status(400)
+      .send({ error: `Unknown platform: ${platform}. Available: ${validPlatforms.join(", ")}` });
+  }
+
+  // Validate direction text size if provided
+  if (direction != null) {
+    if (typeof direction !== "string") {
+      return reply.status(400).send({ error: "direction must be a string" });
+    }
+    if (Buffer.byteLength(direction, "utf-8") > 10240) {
+      return reply.status(400).send({ error: "direction exceeds 10KB limit" });
+    }
+  }
+
+  // Validate score (DirectorScore) if provided for replay
+  let validatedScore: unknown | undefined;
+  if (score != null) {
+    const result = DirectorScore.safeParse(score);
+    if (!result.success) {
+      return reply.status(400).send({ error: `Invalid DirectorScore: ${result.error.message}` });
+    }
+    // Validate archetype exists in the registry (Zod accepts any string, but getArchetype throws for unknown names)
+    try {
+      getArchetype((result.data as { archetype: string }).archetype);
+    } catch {
+      return reply.status(400).send({
+        error: `Score references unknown archetype: ${(result.data as { archetype: string }).archetype}`,
+      });
+    }
+    validatedScore = result.data;
+  }
+
+  const job = await queue.add("render", {
+    topic: topic.trim(),
+    archetype,
+    pacing,
+    platform: platform ?? "youtube",
+    dryRun: dryRun ?? false,
+    noMusic: noMusic === true,
+    noVideo: noVideo === true,
+    ...(direction?.trim() ? { direction: direction.trim() } : {}),
+    ...(validatedScore ? { score: validatedScore } : {}),
+    providers: {
+      llm: providers?.llm ?? "anthropic",
+      tts: providers?.tts ?? "elevenlabs",
+      image: providers?.image ?? "gemini",
+      stock: providers?.stock ?? "pexels",
+      video: providers?.video,
+      videoModel: providers?.videoModel,
+      music: providers?.music ?? "bundled",
+      llmModel: providers?.llmModel,
+      llmBaseUrl: providers?.llmBaseUrl,
+      searchProvider: providers?.searchProvider,
+    },
+    keys: keys ?? {},
+    jobsDir: JOBS_DIR,
+  });
+
+  // Create placeholder meta.json so GET /jobs/:id never 404s for a queued job
+  const jobDir = path.join(JOBS_DIR, job.id!);
+  fs.mkdirSync(jobDir, { recursive: true });
+  const placeholderMeta = {
+    id: job.id,
+    topic: topic.trim(),
+    archetype,
+    pacing,
+    status: "queued",
+    createdAt: new Date().toISOString(),
+    stages: Object.fromEntries(
+      ["research", "director", "tts", "visuals", "assembly", "critic"].map((s) => [
+        s,
+        { status: "pending" },
+      ]),
+    ),
+  };
+  fs.writeFileSync(path.join(jobDir, "meta.json"), JSON.stringify(placeholderMeta, null, 2));
+
+  return reply.status(201).send({
+    id: job.id,
+    topic: topic.trim(),
+    archetype,
+    status: "queued",
+  });
+});
+
+// --- Job listing ---
+app.get("/api/v1/jobs", async (request) => {
+  const { limit = "20", offset = "0" } = request.query as Record<string, string>;
+  const limitNum = Math.min(Number(limit) || 20, 100);
+  const offsetNum = Number(offset) || 0;
+
+  if (!fs.existsSync(JOBS_DIR)) return { jobs: [], total: 0 };
+
+  const dirents = fs.readdirSync(JOBS_DIR, { withFileTypes: true }).filter((d) => d.isDirectory());
+  const entries = await Promise.all(
+    dirents.map(async (d) => {
+      const metaPath = path.join(JOBS_DIR, d.name, "meta.json");
+      try {
+        const raw = await fs.promises.readFile(metaPath, "utf-8");
+        const meta = JSON.parse(raw);
+        return { id: d.name, ...meta };
+      } catch {
+        return { id: d.name, status: "unknown" };
+      }
+    }),
+  );
+  entries.sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
+
+  return {
+    jobs: entries.slice(offsetNum, offsetNum + limitNum),
+    total: entries.length,
+  };
+});
+
+// --- Job detail ---
+app.get<{ Params: { id: string } }>("/api/v1/jobs/:id", async (request, reply) => {
+  if (!isValidJobId(request.params.id)) {
+    return reply.status(400).send({ error: "Invalid job ID" });
+  }
+  const jobDir = path.join(JOBS_DIR, request.params.id);
+  const metaPath = path.join(jobDir, "meta.json");
+
+  if (!fs.existsSync(metaPath)) {
+    return reply.status(404).send({ error: "Job not found" });
+  }
+
+  const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+  return meta;
+});
+
+// --- Job SSE events ---
+app.get<{ Params: { id: string } }>("/api/v1/jobs/:id/events", async (request, reply) => {
+  if (!isValidJobId(request.params.id)) {
+    return reply.status(400).send({ error: "Invalid job ID" });
+  }
+  const jobId = request.params.id;
+
+  // Check if job exists in BullMQ
+  const jobDir = path.join(JOBS_DIR, jobId);
+  const metaPath = path.join(jobDir, "meta.json");
+  const job = await queue.getJob(jobId);
+  if (!job) {
+    // Job may have been cleaned from BullMQ (Redis restart, etc.) â€” fallback to meta.json
+    if (fs.existsSync(metaPath)) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+        if (
+          meta.status === "completed" ||
+          meta.status === "failed" ||
+          meta.status === "cancelled"
+        ) {
+          reply.raw.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          });
+          reply.raw.write(`event: job:snapshot\ndata: ${JSON.stringify(meta)}\n\n`);
+          const terminalEvent = meta.status === "completed" ? "job:completed" : "job:failed";
+          reply.raw.write(
+            `event: ${terminalEvent}\ndata: ${JSON.stringify({ state: meta.status })}\n\n`,
+          );
+          reply.raw.end();
+          return;
+        }
+      } catch {}
+    }
+    return reply.status(404).send({ error: "Job not found" });
+  }
+
+  reply.raw.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+  });
+
+  // Send current state as snapshot
+  if (fs.existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+      reply.raw.write(`event: job:snapshot\ndata: ${JSON.stringify(meta)}\n\n`);
+    } catch {}
+  }
+
+  // If job is already finished, send completion and close
+  const state = await job.getState();
+  if (state === "completed" || state === "failed") {
+    reply.raw.write(`event: job:${state}\ndata: ${JSON.stringify({ state })}\n\n`);
+    reply.raw.end();
+    return;
+  }
+
+  // Guard against double-cleanup (client disconnect + job complete can race)
+  let cleaned = false;
+
+  // Listen for progress updates
+  const onProgress = ({ jobId: progressJobId, data }: { jobId: string; data: unknown }) => {
+    if (cleaned || progressJobId !== jobId) return;
+    try {
+      const eventData = data as Record<string, unknown>;
+      const stage = eventData.stage as string;
+      reply.raw.write(`event: stage:${stage}\ndata: ${JSON.stringify(eventData)}\n\n`);
+    } catch {}
+  };
+
+  const onCompleted = ({ jobId: completedJobId }: { jobId: string }) => {
+    if (completedJobId === jobId) {
+      try {
+        reply.raw.write(`event: job:completed\ndata: {}\n\n`);
+      } catch {}
+      cleanup();
+    }
+  };
+
+  const onFailed = ({
+    jobId: failedJobId,
+    failedReason,
+  }: {
+    jobId: string;
+    failedReason: string;
+  }) => {
+    if (failedJobId === jobId) {
+      try {
+        reply.raw.write(`event: job:failed\ndata: ${JSON.stringify({ error: failedReason })}\n\n`);
+      } catch {}
+      cleanup();
+    }
+  };
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    queueEvents.off("progress", onProgress);
+    queueEvents.off("completed", onCompleted);
+    queueEvents.off("failed", onFailed);
+    try {
+      reply.raw.end();
+    } catch {}
+  };
+
+  queueEvents.on("progress", onProgress);
+  queueEvents.on("completed", onCompleted);
+  queueEvents.on("failed", onFailed);
+
+  // Cleanup on client disconnect
+  request.raw.on("close", cleanup);
+});
+
+// --- Artifact serving (with path traversal protection) ---
+app.get<{ Params: { id: string; "*": string } }>(
+  "/api/v1/jobs/:id/artifacts/*",
+  async (request, reply) => {
+    const jobId = request.params.id;
+    if (!isValidJobId(jobId)) {
+      return reply.status(400).send({ error: "Invalid job ID" });
+    }
+    const artifactPath = request.params["*"];
+
+    const jobDir = path.join(JOBS_DIR, jobId);
+    const fullPath = path.resolve(jobDir, artifactPath);
+
+    // Path traversal protection: ensure resolved path is within the job directory
+    if (
+      !fullPath.startsWith(path.resolve(jobDir) + path.sep) &&
+      fullPath !== path.resolve(jobDir)
+    ) {
+      return reply.status(403).send({ error: "Access denied" });
+    }
+
+    if (!fs.existsSync(fullPath)) {
+      return reply.status(404).send({ error: "Artifact not found" });
+    }
+
+    return reply.sendFile(path.relative(JOBS_DIR, fullPath), JOBS_DIR);
+  },
+);
+
+// --- Job cancellation ---
+app.post<{ Params: { id: string } }>("/api/v1/jobs/:id/cancel", async (request, reply) => {
+  if (!isValidJobId(request.params.id)) {
+    return reply.status(400).send({ error: "Invalid job ID" });
+  }
+  const job = await queue.getJob(request.params.id);
+  if (!job) {
+    return reply.status(404).send({ error: "Job not found" });
+  }
+
+  const state = await job.getState();
+  if (state === "completed" || state === "failed") {
+    return reply.status(409).send({ error: `Job already ${state}` });
+  }
+
+  // Update meta to mark as cancelling (atomic write: tmp + rename)
+  const jobDir = path.join(JOBS_DIR, request.params.id);
+  const metaPath = path.join(jobDir, "meta.json");
+  if (fs.existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+      meta.cancelRequested = true;
+      const tmpPath = path.join(jobDir, ".meta.tmp");
+      fs.writeFileSync(tmpPath, JSON.stringify(meta, null, 2));
+      fs.renameSync(tmpPath, metaPath);
+    } catch {}
+  }
+
+  // moveToFailed handles queued jobs; for active jobs the token won't match
+  // the worker's lock, so we catch and rely on cancelRequested flag instead
+  try {
+    await job.moveToFailed(new Error("Cancelled by user"), "0", true);
+  } catch {}
+  return { status: "cancelled" };
+});
+
+// --- Job deletion ---
+app.delete<{ Params: { id: string } }>("/api/v1/jobs/:id", async (request, reply) => {
+  const jobId = request.params.id;
+  if (!isValidJobId(jobId)) {
+    return reply.status(400).send({ error: "Invalid job ID" });
+  }
+  const jobDir = path.join(JOBS_DIR, jobId);
+
+  if (!fs.existsSync(jobDir)) {
+    return reply.status(404).send({ error: "Job not found" });
+  }
+
+  // Don't delete active jobs
+  const job = await queue.getJob(jobId);
+  if (job) {
+    const state = await job.getState();
+    if (state === "active" || state === "waiting") {
+      return reply.status(409).send({ error: "Cannot delete an active job" });
+    }
+    await job.remove();
+  }
+
+  fs.rmSync(jobDir, { recursive: true, force: true });
+  return { status: "deleted" };
+});
+
+// --- Auto-pruning helper ---
+async function pruneOldJobs() {
+  if (MAX_JOBS <= 0) return;
+
+  const dirs = fs
+    .readdirSync(JOBS_DIR, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => {
+      const metaPath = path.join(JOBS_DIR, d.name, "meta.json");
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+        return { id: d.name, status: meta.status, createdAt: meta.createdAt ?? "" };
+      } catch {
+        return { id: d.name, status: "unknown", createdAt: "" };
+      }
+    })
+    .filter(
+      (j) =>
+        j.status === "completed" ||
+        j.status === "failed" ||
+        j.status === "cancelled" ||
+        j.status === "unknown",
+    )
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+  while (dirs.length > MAX_JOBS) {
+    const oldest = dirs.shift();
+    if (oldest) {
+      fs.rmSync(path.join(JOBS_DIR, oldest.id), { recursive: true, force: true });
+    }
+  }
+}
+
+// Export for worker to call after job completion
+export { JOBS_DIR, MAX_JOBS, pruneOldJobs };
+
+// --- Serve frontend SPA ---
+if (fs.existsSync(WEB_DIST)) {
+  await app.register(fastifyStatic, {
+    root: WEB_DIST,
+    prefix: "/",
+    decorateReply: false,
+    wildcard: false,
+  });
+
+  // SPA fallback: serve index.html for all non-API routes
+  app.setNotFoundHandler((request, reply) => {
+    if (request.url.startsWith("/api/")) {
+      return reply.status(404).send({ error: "Not found" });
+    }
+    return reply.sendFile("index.html", WEB_DIST);
+  });
+}
+
+// --- Start server ---
+try {
+  await app.listen({ port: PORT, host: HOST });
+  console.log(`OpenReels API server running on http://${HOST}:${PORT}`);
+} catch (err) {
+  app.log.error(err);
+  process.exit(1);
+}
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { type Job, Worker } from "bullmq";
+import IORedis from "ioredis";
+import type { PipelineCallbacks, StageName } from "./pipeline/orchestrator.js";
+import { runPipeline } from "./pipeline/orchestrator.js";
+import { createProviders, createVerificationModel } from "./providers/factory.js";
+import { validateManifest } from "./providers/music/bundled.js";
+import { DirectorScore } from "./schema/director-score.js";
+import type {
+  ImageProviderKey,
+  LLMProviderKey,
+  MusicProviderKey,
+  SearchProviderKey,
+  StockProviderKey,
+  TTSProviderKey,
+  VideoProviderKey,
+} from "./schema/providers.js";
+
+const REDIS_URL = process.env["REDIS_URL"] ?? "redis://localhost:6379";
+const JOBS_DIR = process.env["JOBS_DIR"] ?? path.join(process.cwd(), "jobs");
+const MAX_JOBS = process.env["MAX_JOBS"] ? Number(process.env["MAX_JOBS"]) : 0;
+
+fs.mkdirSync(JOBS_DIR, { recursive: true });
+
+const redis = new IORedis(REDIS_URL, { maxRetriesPerRequest: null });
+
+// Validate music manifest at startup â€” warn but don't crash
+try {
+  const { valid, missing } = validateManifest();
+  if (!valid) {
+    console.warn(
+      `[worker] Music manifest warning: ${missing.length} tracks missing: ${missing.join(", ")}`,
+    );
+  }
+} catch {
+  // Music manifest not available â€” music selection will gracefully degrade
+}
+
+interface JobData {
+  topic: string;
+  archetype?: string;
+  pacing?: string;
+  platform: string;
+  dryRun: boolean;
+  noMusic?: boolean;
+  noVideo?: boolean;
+  direction?: string;
+  score?: Record<string, unknown>;
+  providers: {
+    llm: string;
+    tts: string;
+    image: string;
+    stock: string;
+    video?: string;
+    videoModel?: string;
+    music?: string;
+    llmModel?: string;
+    llmBaseUrl?: string;
+    searchProvider?: SearchProviderKey;
+  };
+  keys: Record<string, string>;
+  jobsDir: string;
+}
+
+interface JobMeta {
+  id: string;
+  topic: string;
+  archetype?: string;
+  status: string;
+  createdAt: string;
+  completedAt?: string;
+  cancelRequested?: boolean;
+  stages: Record<string, { status: string; detail?: string; durationSec?: number }>;
+  costEstimate?: unknown;
+  actualCost?: unknown;
+  videoPath?: string;
+  runDir?: string;
+  researchData?: { summary: string; key_facts: string[]; mood: string };
+  score?: unknown; // DirectorScore
+  criticReview?: { score: number; strengths: string[]; weaknesses: string[] };
+  musicTrack?: { trackId: string; mood: string; requestedMood: string; fallback: boolean };
+  musicGeneration?: {
+    provider: string;
+    prompt?: string;
+    metadata?: Record<string, unknown>;
+    fallback: boolean;
+  };
+  revisionHistory?: { round: number; score: number }[];
+  error?: string;
+}
+
+function writeMeta(jobDir: string, meta: JobMeta) {
+  const tmpPath = jobDir + "/.meta.tmp";
+  fs.writeFileSync(tmpPath, JSON.stringify(meta, null, 2));
+  fs.renameSync(tmpPath, path.join(jobDir, "meta.json"));
+}
+
+const worker = new Worker<JobData>(
+  "openreels",
+  async (job: Job<JobData>) => {
+    const { topic, archetype, pacing, platform, dryRun, noMusic, noVideo, direction, score, providers, keys } =
+      job.data;
+    const jobDir = path.join(JOBS_DIR, job.id!);
+    fs.mkdirSync(jobDir, { recursive: true });
+
+    // Initialize meta
+    const meta: JobMeta = {
+      id: job.id!,
+      topic,
+      archetype,
+      status: "running",
+      createdAt: new Date().toISOString(),
+      stages: {},
+    };
+
+    // Initialize all stages as pending
+    for (const name of ["research", "director", "tts", "visuals", "assembly", "critic"]) {
+      meta.stages[name] = { status: "pending" };
+    }
+    writeMeta(jobDir, meta);
+
+    // Create providers with per-job keys
+    const providerInstances = createProviders({
+      llm: providers.llm as LLMProviderKey,
+      tts: providers.tts as TTSProviderKey,
+      image: providers.image as ImageProviderKey,
+      stock: providers.stock as StockProviderKey,
+      video: providers.video as VideoProviderKey | undefined,
+      videoModel: providers.videoModel,
+      music: (providers.music as MusicProviderKey) ?? "bundled",
+      keys,
+      llmModel: providers.llmModel,
+      llmBaseUrl: providers.llmBaseUrl,
+      searchProvider: providers.searchProvider,
+    });
+
+    // Build callbacks that emit BullMQ progress events and update meta.json
+    const callbacks: PipelineCallbacks = {
+      onRunDir(runDir: string) {
+        meta.runDir = path.relative(jobDir, runDir);
+        writeMeta(jobDir, meta);
+      },
+
+      onStageStart(stage: StageName) {
+        meta.stages[stage] = { status: "running" };
+        writeMeta(jobDir, meta);
+        job.updateProgress({ stage, type: "start" });
+      },
+
+      onStageComplete(stage: StageName, detail: string, durationSec: number) {
+        meta.stages[stage] = { status: "done", detail, durationSec };
+        writeMeta(jobDir, meta);
+        job.updateProgress({ stage, type: "complete", detail, durationSec });
+      },
+
+      onStageSkip(stage: StageName, reason: string) {
+        meta.stages[stage] = { status: "skipped", detail: reason };
+        writeMeta(jobDir, meta);
+        job.updateProgress({ stage, type: "skipped", reason });
+      },
+
+      onStageError(stage: StageName, error: string) {
+        meta.stages[stage] = { status: "error", detail: error };
+        writeMeta(jobDir, meta);
+        job.updateProgress({ stage, type: "error", error });
+      },
+
+      onProgress(stage: StageName, data: Record<string, unknown>) {
+        // Store rich data in meta for SSE reconnection support
+        if (data.type === "results") {
+          meta.researchData = {
+            summary: data.summary as string,
+            key_facts: data.key_facts as string[],
+            mood: data.mood as string,
+          };
+          writeMeta(jobDir, meta);
+        } else if (data.type === "score") {
+          meta.score = data.score;
+          writeMeta(jobDir, meta);
+        } else if (data.type === "music") {
+          meta.musicTrack = {
+            trackId: data.track as string,
+            mood: data.mood as string,
+            requestedMood: data.requestedMood as string,
+            fallback: data.fallback as boolean,
+          };
+          writeMeta(jobDir, meta);
+        } else if (data.type === "music_resolved") {
+          meta.musicGeneration = {
+            provider: data.provider as string,
+            prompt: data.prompt as string | undefined,
+            metadata: data.metadata as Record<string, unknown> | undefined,
+            fallback: data.fallback as boolean,
+          };
+          writeMeta(jobDir, meta);
+        } else if (data.type === "revision") {
+          if (!meta.revisionHistory) meta.revisionHistory = [];
+          meta.revisionHistory.push({
+            round: data.round as number,
+            score: data.critiqueScore as number,
+          });
+          writeMeta(jobDir, meta);
+        } else if (data.type === "review") {
+          meta.criticReview = {
+            score: data.score as number,
+            strengths: data.strengths as string[],
+            weaknesses: data.weaknesses as string[],
+          };
+          writeMeta(jobDir, meta);
+        }
+        job.updateProgress({ stage, ...data });
+      },
+
+      async onCostEstimate(estimate) {
+        meta.costEstimate = estimate;
+        writeMeta(jobDir, meta);
+        job.updateProgress({ stage: "director", type: "cost_estimate", estimate });
+        // Auto-confirm in worker mode (no interactive prompt)
+        return true;
+      },
+
+      onActualCost(cost) {
+        meta.actualCost = cost;
+        writeMeta(jobDir, meta);
+      },
+
+      onLog(message: string) {
+        // Worker logs go to stdout (captured by Docker logs)
+        console.log(`[job:${job.id}] ${message}`);
+      },
+
+      isCancelled() {
+        // Check meta.json for cancel flag and sync back to in-memory meta
+        try {
+          const currentMeta = JSON.parse(fs.readFileSync(path.join(jobDir, "meta.json"), "utf-8"));
+          if (currentMeta.cancelRequested === true) {
+            meta.cancelRequested = true;
+            return true;
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      },
+    };
+
+    // Create verification model with per-job API keys
+    const LLM_KEY_MAP: Record<string, string> = {
+      anthropic: "ANTHROPIC_API_KEY",
+      openai: "OPENAI_API_KEY",
+      gemini: "GOOGLE_API_KEY",
+      openrouter: "OPENROUTER_API_KEY",
+      "openai-compatible": "OPENREELS_LLM_API_KEY",
+    };
+    const llmKeyName = LLM_KEY_MAP[providers.llm] ?? "ANTHROPIC_API_KEY";
+    const llmKey = keys[llmKeyName];
+    const verifyModel = createVerificationModel(
+      providers.llm as LLMProviderKey,
+      providers.llmModel,
+      llmKey,
+    );
+
+    // Parse replay score if provided
+    const replayScore = score ? DirectorScore.parse(score) : undefined;
+
+    // Direction is ignored when replaying (score already incorporates creative intent)
+    const effectiveDirection = replayScore ? undefined : direction;
+
+    // Run the pipeline
+    const result = await runPipeline(
+      {
+        topic,
+        llm: providerInstances.llm,
+        tts: providerInstances.tts,
+        ttsProvider: providers.tts as TTSProviderKey,
+        imageGen: providerInstances.imageGen,
+        imageProvider: providers.image as ImageProviderKey,
+        stock: providerInstances.stock,
+        videoProviders: noVideo ? [] : providerInstances.videoProviders,
+        videoProvider: providers.video as VideoProviderKey | undefined,
+        noVideo: noVideo === true,
+        archetype,
+        pacing,
+        platform,
+        dryRun,
+        noMusic,
+        musicProvider: providerInstances.music,
+        musicProviderKey: (providers.music as MusicProviderKey) ?? "bundled",
+        preview: false,
+        outputDir: jobDir,
+        yes: true,
+        verifyModel,
+        direction: effectiveDirection,
+        replayScore,
+      },
+      callbacks,
+    );
+
+    // Update final meta
+    meta.status = meta.cancelRequested ? "cancelled" : "completed";
+    meta.completedAt = new Date().toISOString();
+    if (result.videoPath) {
+      meta.videoPath = path.relative(jobDir, result.videoPath);
+      // Store runDir explicitly for frontend artifact fetching
+      meta.runDir = path.relative(jobDir, result.outputDir);
+    }
+    writeMeta(jobDir, meta);
+
+    // Auto-prune old jobs if MAX_JOBS is set
+    if (MAX_JOBS > 0) {
+      pruneOldJobs(JOBS_DIR, MAX_JOBS);
+    }
+
+    return { videoPath: result.videoPath, outputDir: result.outputDir };
+  },
+  {
+    connection: redis,
+    concurrency: 1,
+    lockDuration: 600_000, // 10 minutes â€” Remotion renders can be slow
+  },
+);
+
+function pruneOldJobs(jobsDir: string, maxJobs: number) {
+  const dirs = fs
+    .readdirSync(jobsDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => {
+      const metaPath = path.join(jobsDir, d.name, "meta.json");
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+        return { id: d.name, status: meta.status, createdAt: meta.createdAt ?? "" };
+      } catch {
+        return { id: d.name, status: "unknown", createdAt: "" };
+      }
+    })
+    .filter(
+      (j) =>
+        j.status === "completed" ||
+        j.status === "failed" ||
+        j.status === "cancelled" ||
+        j.status === "unknown",
+    )
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+  while (dirs.length > maxJobs) {
+    const oldest = dirs.shift();
+    if (oldest) {
+      fs.rmSync(path.join(jobsDir, oldest.id), { recursive: true, force: true });
+      console.log(`[pruner] Removed old job: ${oldest.id}`);
+    }
+  }
+}
+
+worker.on("completed", (job) => {
+  console.log(`[worker] Job ${job.id} completed`);
+});
+
+worker.on("failed", (job, err) => {
+  console.error(`[worker] Job ${job?.id} failed:`, err.message);
+
+  // Update meta to reflect failure (atomic write to prevent corruption)
+  if (job?.id) {
+    const jobDir = path.join(JOBS_DIR, job.id);
+    try {
+      const meta = JSON.parse(fs.readFileSync(path.join(jobDir, "meta.json"), "utf-8"));
+      meta.status = meta.cancelRequested ? "cancelled" : "failed";
+      meta.error = err.message;
+      meta.completedAt = new Date().toISOString();
+      // Mark whatever stage was "running" as "error" so the UI can identify it
+      if (meta.stages) {
+        for (const stage of Object.keys(meta.stages)) {
+          if (meta.stages[stage].status === "running") {
+            meta.stages[stage] = { status: "error", detail: err.message };
+          }
+        }
+      }
+      writeMeta(jobDir, meta);
+    } catch {}
+  }
+});
+
+console.log("OpenReels worker started, waiting for jobs...");

@@ -1,4 +1,8 @@
-import wavefile from "wavefile";
+//import wavefile from "wavefile";
+//Replace with a named import
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const { WaveFile } = require("wavefile") as typeof import("wavefile");
 import type { WordTimestamp } from "../../schema/providers.js";
 
 type TranscriberPipeline = (
@@ -19,7 +23,9 @@ type TranscriberPipeline = (
  *                                                        WordTimestamp[]
  */
 export class WhisperAligner {
-  private static MODEL_ID = "onnx-community/whisper-small.en_timestamped";
+  //private static MODEL_ID = "onnx-community/whisper-small.en_timestamped";
+  //Enable multilang
+  private static MODEL_ID = "onnx-community/whisper-small_timestamped";
   private transcriber: TranscriberPipeline | null = null;
   private loadingPromise: Promise<TranscriberPipeline> | null = null;
 
@@ -61,6 +67,7 @@ export class WhisperAligner {
       return_timestamps: "word",
       chunk_length_s: 30,
       stride_length_s: 5,
+	  language: process.env.WHISPER_LANGUAGE || undefined,
     });
 
     const whisperWords: WordTimestamp[] = (result.chunks ?? []).map((c) => ({
@@ -130,7 +137,16 @@ export class WhisperAligner {
    * Uses wavefile for format detection and resampling.
    */
   private audioToFloat32(audio: Buffer): Float32Array {
-    const wav = new wavefile.WaveFile(audio);
+    //const wav = new wavefile.WaveFile(audio);
+	// Replace with a CJS/ESM-safe constructor lookup
+	//const WaveFileCtor =
+	//  (wavefile as unknown as { WaveFile?: typeof wavefile.WaveFile; default?: { WaveFile: typeof wavefile.WaveFile } }).WaveFile ??
+	//  (wavefile as unknown as { default?: { WaveFile: typeof wavefile.WaveFile } }).default?.WaveFile;
+	//if (!WaveFileCtor) {
+	//  throw new Error("Failed to load WaveFile constructor from wavefile module");
+	//}
+	//const wav = new WaveFileCtor(audio);
+	const wav = new WaveFile(audio);
 
     wav.toBitDepth("32f");
     wav.toSampleRate(16000);

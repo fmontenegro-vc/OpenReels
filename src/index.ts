@@ -9,6 +9,10 @@ import { createCliCallbacks, runPipeline } from "./pipeline/orchestrator.js";
 import { createProviders, createVerificationModel } from "./providers/factory.js";
 import { DirectorScore } from "./schema/director-score.js";
 
+// @ts-ignore
+import { Agent, setGlobalDispatcher } from "undici";
+setGlobalDispatcher(new Agent({ headersTimeout: 1_800_000, bodyTimeout: 1_800_000, connectTimeout: 60_000 }));
+
 async function main(): Promise<void> {
   const opts = parseArgs();
 
@@ -126,6 +130,7 @@ async function main(): Promise<void> {
       noMusic: opts.noMusic,
       musicProvider: music,
       musicProviderKey: opts.musicProvider,
+	  searchProvider: opts.searchProvider,
       videoProviders: opts.noVideo ? [] : videoProviders,
       videoProvider: opts.videoProvider,
       noVideo: opts.noVideo,

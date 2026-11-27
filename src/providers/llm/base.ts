@@ -166,11 +166,57 @@ export abstract class BaseLLM implements LLMProvider {
   }): Promise<LLMResult<z.infer<T>>> {
     const languageModel = this.createLanguageModel();
 
+    // Local OpenAI-compatible endpoints (Ollama) can return empty `content` under strict
+    // json_schema mode when thinking models exhaust reasoning tokens. Use plain JSON text
+    // generation + Zod validation for reliable extraction and clear retry errors.
+    if (this.id === "openai-compatible") {
+      const jsonInstruction =
+        "\n\nCRITICAL OUTPUT FORMAT: Respond with ONLY a valid raw JSON object matching the requested schema. Do not wrap in markdown fences or include any commentary.";
+      const result = await generateText({
+        model: languageModel,
+        system: opts.systemPrompt + jsonInstruction,
+        prompt: opts.userMessage,
+        maxOutputTokens: 8192,
+		providerOptions: {
+          "openreels-custom": {
+            reasoningEffort: "none",
+          },
+		},
+      });
+
+      const raw = result.text.trim();
+      if (!raw) {
+        console.warn(
+          `[openai-compatible] Empty text returned (finishReason=${result.finishReason}, reasoningLength=${result.reasoningText?.length ?? 0})`,
+        );
+        throw new Error(`${this.id} returned empty text (finishReason=${result.finishReason})`);
+      }
+
+      const cleaned = raw
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/i, "")
+        .trim();
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) {
+        throw new Error(`${this.id} did not return a JSON object: ${cleaned.slice(0, 200)}`);
+      }
+
+      const parsed = opts.schema.parse(JSON.parse(jsonMatch[0]));
+      return {
+        data: parsed,
+        usage: {
+          inputTokens: result.usage.inputTokens ?? 0,
+          outputTokens: result.usage.outputTokens ?? 0,
+        },
+      };
+    }
+
     const result = await generateText({
       model: languageModel,
       system: opts.systemPrompt,
       prompt: opts.userMessage,
       output: Output.object({ schema: opts.schema }),
+      maxOutputTokens: 8192,
     });
 
     if (result.output == null) {

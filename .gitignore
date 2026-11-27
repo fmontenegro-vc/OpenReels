@@ -10,3 +10,16 @@ docs/src/data/
 docs/.source/
 docs/cli.json
 docs/next-env.d.ts
+
+# Local secrets & generated media
+.env
+output/
+runs/
+openreels-cache/
+node_modules/
+dist/
+.mastra/
+*.mp4
+*.mp3
+*.wav
+*.onnx

@@ -1,13 +1,18 @@
-FROM node:22-bookworm-slim
+FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
 
-# Install system dependencies: ffmpeg (includes ffprobe) and Chrome Headless Shell shared libs
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install Node.js 22, pnpm, ffmpeg, and Chrome Headless Shell shared libs
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    ca-certificates \
+    gnupg \
     ffmpeg \
     libnss3 \
     libdbus-1-3 \
     libatk1.0-0 \
     libgbm-dev \
-    libasound2 \
+    libasound2t64 \
     libxrandr2 \
     libxkbcommon-dev \
     libxfixes3 \
@@ -15,17 +20,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxdamage1 \
     libatk-bridge2.0-0 \
     libcups2 \
+  && mkdir -p /etc/apt/keyrings \
+  && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+  && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" | tee /etc/apt/sources.list.d/nodesource.list \
+  && apt-get update && apt-get install -y --no-install-recommends nodejs \
+  && corepack enable pnpm \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Enable pnpm via corepack
-RUN corepack enable pnpm
-
-# Install dependencies (pnpm workspace — root + web only, docs deploys separately)
+# Allow native build scripts & install dependencies (forcing onnxruntime-node 1.24.3 to avoid 1.21.0 404)
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY web/package.json ./web/
-RUN pnpm install --frozen-lockfile --filter=!docs
+ENV pnpm_config_dangerously_allow_all_builds=true
+RUN pnpm install --no-frozen-lockfile --filter=!docs
 
 # Install Chrome Headless Shell for Remotion rendering
 RUN npx remotion browser ensure
@@ -34,7 +42,7 @@ RUN npx remotion browser ensure
 COPY . .
 
 # Build frontend
-RUN cd web && npx vite build
+RUN pnpm --filter ./web exec vite build
 
 # Create directories
 RUN mkdir -p /output /app/jobs

@@ -162,10 +162,12 @@ app.get("/api/v1/providers", async () => ({
   image: [
     { key: "gemini", label: "Google Gemini" },
     { key: "openai", label: "OpenAI (GPT Image)" },
+	{ key: "comfyui", label: "ComfyUI (Local)" },
   ],
   video: [
     { key: "gemini", label: "Google Veo" },
     { key: "fal", label: "fal.ai (Kling, Wan, etc.)" },
+	{ key: "comfyui", label: "ComfyUI (Local)" },
   ],
 }));
 

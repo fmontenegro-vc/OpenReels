@@ -19,6 +19,7 @@ import type {
   VideoProvider,
   VideoProviderKey,
 } from "../schema/providers.js";
+import { ComfyUIImage } from "./image/comfyui.js";
 import { GeminiImage } from "./image/gemini.js";
 import { OpenAIImage } from "./image/openai.js";
 import { AnthropicLLM } from "./llm/anthropic.js";
@@ -38,6 +39,7 @@ import { InworldTTS } from "./tts/inworld.js";
 import { KokoroTTS } from "./tts/kokoro.js";
 import { OpenAITTS } from "./tts/openai.js";
 import { WhisperAligner } from "./tts/whisper-aligner.js";
+import { ComfyUIVideo } from "./video/comfyui.js";
 import { FalVideo } from "./video/fal.js";
 import { GeminiVideo } from "./video/gemini.js";
 
@@ -104,7 +106,7 @@ function resolveSearchTools(
   console.warn(
     "\nWarning: No search provider configured. TAVILY_API_KEY not set.\n" +
       "Research agent will use parametric knowledge only (no web search).\n" +
-      "Get a key: https://tavily.com/ or use --search-provider none to suppress this warning.\n",
+      "Get a key: https://tavily.com or use --search-provider none to suppress this warning.\n",
   );
   return {};
 }
@@ -162,9 +164,11 @@ export function createProviders(config: ProviderConfig): Providers {
   }
 
   const imageGen: ImageProvider =
-    config.image === "openai"
-      ? new OpenAIImage(undefined, k["OPENAI_API_KEY"])
-      : new GeminiImage(undefined, k["GOOGLE_API_KEY"]);
+    config.image === "comfyui"
+      ? new ComfyUIImage()
+      : config.image === "openai"
+        ? new OpenAIImage(undefined, k["OPENAI_API_KEY"])
+        : new GeminiImage(undefined, k["GOOGLE_API_KEY"]);
 
   // Build stock provider array: construct both if both keys are available
   const stock: StockProvider[] = [];
@@ -185,9 +189,13 @@ export function createProviders(config: ProviderConfig): Providers {
   const videoProviders: VideoProvider[] = [];
   const googleKey = k["GOOGLE_API_KEY"] ?? process.env["GOOGLE_API_KEY"];
   const falKey = k["FAL_API_KEY"] ?? process.env["FAL_API_KEY"];
-  const videoPrimary = config.video ?? (googleKey ? "gemini" : falKey ? "fal" : undefined);
+  const comfyUrl = process.env["COMFYUI_URL"];
+  const videoPrimary =
+    config.video ?? (comfyUrl ? "comfyui" : googleKey ? "gemini" : falKey ? "fal" : undefined);
 
-  if (videoPrimary === "fal") {
+  if (videoPrimary === "comfyui") {
+    videoProviders.push(new ComfyUIVideo());
+  } else if (videoPrimary === "fal") {
     if (falKey) videoProviders.push(new FalVideo(undefined, falKey));
     if (googleKey) videoProviders.push(new GeminiVideo(config.videoModel, googleKey));
   } else if (videoPrimary === "gemini" || videoPrimary === undefined) {
@@ -245,7 +253,9 @@ export function createVerificationModel(
         name: "openreels-custom",
         baseURL: baseUrl,
         ...(apiKey ? { apiKey } : {}),
+		supportsStructuredOutputs: true,
       });
+
       return compat(model ?? "gpt-4o");
     }
     default: {

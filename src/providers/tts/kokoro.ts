@@ -31,35 +31,57 @@ export class KokoroTTS implements TTSProvider {
       const configPath = join(tmp, "config.json");
       const outputPath = join(tmp, "output.wav");
 
-      await writeFile(
-        configPath,
-        JSON.stringify({ text, voice: this.voice, outputPath }),
-      );
-
-      await new Promise<void>((resolve, reject) => {
-        execFile(
-          "npx",
-          ["tsx", WORKER_PATH, configPath],
-          { timeout: 300_000, maxBuffer: 10 * 1024 * 1024 },
-          (err, _stdout, stderr) => {
-            if (err) {
-              const msg = stderr?.trim() || err.message;
-              reject(
-                new Error(
-                  `Kokoro TTS failed: ${msg}. ` +
-                    "Ensure kokoro-js is installed (pnpm install). " +
-                    "The Kokoro model (~86MB) downloads from HuggingFace on first run.",
-                ),
-              );
-            } else {
-              resolve();
-            }
-          },
+      if (this.voice.startsWith("es_")) {
+        const piperDir = "/root/.openreels/cache/piper";
+        const modelPath = join(piperDir, `${this.voice}.onnx`);
+        await new Promise<void>((resolve, reject) => {
+          const child = execFile(
+            join(piperDir, "piper"),
+            ["--model", modelPath, "--output_file", outputPath],
+            {
+              timeout: 120_000,
+              maxBuffer: 10 * 1024 * 1024,
+              env: { ...process.env, LD_LIBRARY_PATH: piperDir },
+            },
+            (err, _stdout, stderr) => {
+              if (err) {
+                reject(new Error(`Piper TTS failed: ${stderr || err.message}`));
+              } else {
+                resolve();
+              }
+            },
+          );
+          child.stdin?.write(text);
+          child.stdin?.end();
+        });
+      } else {
+        await writeFile(
+          configPath,
+          JSON.stringify({ text, voice: this.voice, outputPath }),
         );
-      });
+
+        await new Promise<void>((resolve, reject) => {
+          execFile(
+            "npx",
+            ["tsx", WORKER_PATH, configPath],
+            { timeout: 300_000, maxBuffer: 10 * 1024 * 1024 },
+            (err, _stdout, stderr) => {
+              if (err) {
+                reject(
+                  new Error(
+                    `Kokoro TTS failed: ${stderr || err.message}. Ensure kokoro-js is installed (pnpm install). The Kokoro model (~86MB) downloads from HuggingFace on first run.`,
+                  ),
+                );
+              } else {
+                resolve();
+              }
+            },
+          );
+        });
+      }
 
       const audio = await readFile(outputPath);
-      return { audio: Buffer.from(audio), words: [] };
+      return { audio, words: [] };
     } finally {
       await rm(tmp, { recursive: true, force: true }).catch(() => {});
     }

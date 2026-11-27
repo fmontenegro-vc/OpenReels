@@ -4,9 +4,9 @@ import type { MusicMood } from "./director-score.js";
 export type LLMProviderKey = "anthropic" | "openai" | "gemini" | "openrouter" | "openai-compatible";
 export type SearchProviderKey = "native" | "tavily" | "none";
 export type TTSProviderKey = "elevenlabs" | "inworld" | "kokoro" | "gemini-tts" | "openai-tts";
-export type ImageProviderKey = "gemini" | "openai";
+export type ImageProviderKey = "gemini" | "openai" | "comfyui";
 export type StockProviderKey = "pexels" | "pixabay";
-export type VideoProviderKey = "gemini" | "fal";
+export type VideoProviderKey = "gemini" | "fal" | "comfyui";
 export type MusicProviderKey = "bundled" | "lyria";
 
 export interface LLMUsage {

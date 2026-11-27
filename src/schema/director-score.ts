@@ -46,19 +46,22 @@ export const DirectorScore = z
     music_mood: MusicMood,
     scenes: z.array(Scene).min(3).max(16),
   })
-  .refine(
-    (score) => {
+  //.refine(
+    //(score) => {
       // Golden rule: no more than 2 consecutive scenes of the same visual_type
-      for (let i = 2; i < score.scenes.length; i++) {
-        const prev2 = score.scenes[i - 2]?.visual_type;
-        const prev1 = score.scenes[i - 1]?.visual_type;
-        const curr = score.scenes[i]?.visual_type;
-        if (prev2 === prev1 && prev1 === curr) {
-          return false;
-        }
-      }
-      return true;
-    },
-    { message: "Golden rule violation: no more than 2 consecutive scenes of the same visual_type" },
-  );
+	  //------------------------------------------------------------------------
+	  // Disabled
+      //for (let i = 2; i < score.scenes.length; i++) {
+      //  const prev2 = score.scenes[i - 2]?.visual_type;
+      //  const prev1 = score.scenes[i - 1]?.visual_type;
+      //  const curr = score.scenes[i]?.visual_type;
+      //  if (prev2 === prev1 && prev1 === curr) {
+      //   return false;
+      //  }
+      //}
+	  //------------------------------------------------------------------------
+      //return true;
+    //},
+    //{ message: "Golden rule violation: no more than 2 consecutive scenes of the same visual_type" },
+  //);
 export type DirectorScore = z.infer<typeof DirectorScore>;

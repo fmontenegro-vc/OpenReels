@@ -1,0 +1,63 @@
+{
+    "emotional_arc":  "curiosity-to-existential-dread",
+    "archetype":  "surreal_dreamscape",
+    "music_mood":  "mysterious_ambient",
+    "scenes":  [
+                   {
+                       "visual_type":  "ai_image",
+                       "visual_prompt":  "A clown in a high-tech white spacesuit with exaggerated red and white face paint, floating in a vibrant purple and gold nebula, surreal and eerie atmosphere.",
+                       "motion":  "zoom_in",
+                       "script_line":  "Why does the image of a clown in space feel so deeply unsettling?",
+                       "transition":  "slide_left"
+                   },
+                   {
+                       "visual_type":  "ai_image",
+                       "visual_prompt":  "slow drifting stars",
+                       "motion":  "static",
+                       "script_line":  "It is a concept known as Cosmic Absurdism, where the human and the infinite collide.",
+                       "transition":  "slide_right"
+                   },
+                   {
+                       "visual_type":  "ai_image",
+                       "visual_prompt":  "vintage clown face",
+                       "motion":  "static",
+                       "script_line":  "Think about it: a clown is a performer built for laughter and human connection.",
+                       "transition":  "crossfade"
+                   },
+                   {
+                       "visual_type":  "ai_video",
+                       "visual_prompt":  "A clown in a spacesuit floating in zero gravity, hair and fabric drifting slowly, rotating in a dark void.",
+                       "motion":  "static",
+                       "script_line":  "Now, place that figure in the silent, indifferent vacuum of the deep universe.",
+                       "transition":  "wipe"
+                   },
+                   {
+                       "visual_type":  "ai_image",
+                       "visual_prompt":  "SILENT VOID",
+                       "motion":  "static",
+                       "script_line":  "In a place where sound cannot travel, a joke becomes a haunting, eternal silence.",
+                       "transition":  "slide_left"
+                   },
+                   {
+                       "visual_type":  "ai_image",
+                       "visual_prompt":  "A surrealist portrait of a clown whose face is a swirling galaxy of stars and dust, dreamcore aesthetic.",
+                       "motion":  "zoom_out",
+                       "script_line":  "This is the Uncanny Valley of the stars, where our tiny efforts feel like a cosmic joke.",
+                       "transition":  "crossfade"
+                   },
+                   {
+                       "visual_type":  "ai_image",
+                       "visual_prompt":  "earth from space",
+                       "motion":  "static",
+                       "script_line":  "We are a colorful, slightly ridiculous species trying to decode a terrifyingly beautiful void.",
+                       "transition":  "none"
+                   },
+                   {
+                       "visual_type":  "ai_image",
+                       "visual_prompt":  "DOES IT HAUNT YOU?",
+                       "motion":  "static",
+                       "script_line":  "Does this thought haunt you? Drop your thoughts in the comments.",
+                       "transition":  "none"
+                   }
+               ]
+}
